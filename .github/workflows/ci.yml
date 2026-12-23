@@ -29,12 +29,12 @@ jobs:
           - os: macos-latest
             cc: clang
             preset: release
-            install_cmd: brew install ninja pcre2
+            install_cmd: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ninja pcre2
             extra_cmake_args: ""
           - os: macos-latest
             cc: clang
             preset: asan
-            install_cmd: brew install ninja pcre2
+            install_cmd: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ninja pcre2
             extra_cmake_args: ""
 
     runs-on: ${{ matrix.os }}
