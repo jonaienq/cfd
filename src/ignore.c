@@ -70,6 +70,7 @@ struct cfd_ignore_ctx {
     bool show_errors;
     bool disabled;
     bool any_file_negation;
+    bool has_anchored_global;
 
     char cwd[PATH_MAX];
     size_t cwd_len;
@@ -113,6 +114,7 @@ struct cfd_ignore_frame {
     bool in_git;
     bool is_git_root;
     bool has_negation;
+    bool chain_has_anchored;
 
     cfd_ruleset_t fdignore;
     cfd_ruleset_t ignore;
@@ -600,7 +602,7 @@ static bool ruleset_parse_buffer(cfd_arena_t *arena, const char *buf, size_t len
         len -= 3;
     }
 
-    parsed_rule_t stack_rules[64];
+    parsed_rule_t stack_rules[64] = {0};
     parsed_rule_t *rules = stack_rules;
     size_t cap = 64;
     size_t count = 0;
@@ -1057,6 +1059,9 @@ cfd_ignore_ctx_t *cfd_ignore_ctx_create(const cfd_config_t *cfg) {
 
         if (cfg->num_excludes > 0) {
             ruleset_parse_list(&ctx->arena, cfg->excludes, cfg->num_excludes, &ctx->cli_excludes);
+            if (ctx->cli_excludes.has_anchored) {
+                ctx->has_anchored_global = true;
+            }
         }
 
         if (cfg->num_ignore_files > 0) {
@@ -1079,6 +1084,9 @@ cfd_ignore_ctx_t *cfd_ignore_ctx_create(const cfd_config_t *cfg) {
                             if (tmp.has_negation) {
                                 ctx->any_file_negation = true;
                             }
+                            if (tmp.has_anchored) {
+                                ctx->has_anchored_global = true;
+                            }
                             ctx->ignore_files[loaded++] = tmp;
                         }
                     }
@@ -1092,12 +1100,18 @@ cfd_ignore_ctx_t *cfd_ignore_ctx_create(const cfd_config_t *cfg) {
             if (ctx->global_gitignore.has_negation) {
                 ctx->any_file_negation = true;
             }
+            if (ctx->global_gitignore.has_anchored) {
+                ctx->has_anchored_global = true;
+            }
         }
 
         if (!ctx->no_ignore && !ctx->no_global_ignore_file) {
             load_global_fdignore(ctx);
             if (ctx->global_fdignore.has_negation) {
                 ctx->any_file_negation = true;
+            }
+            if (ctx->global_fdignore.has_anchored) {
+                ctx->has_anchored_global = true;
             }
         }
     }
@@ -1117,6 +1131,13 @@ void cfd_ignore_ctx_destroy(cfd_ignore_ctx_t *ctx) {
 
 bool cfd_ignore_is_disabled(const cfd_ignore_ctx_t *ctx) {
     return ctx == nullptr || ctx->disabled;
+}
+
+bool cfd_ignore_needs_rel_path(const cfd_ignore_ctx_t *ctx, const cfd_ignore_frame_t *frame) {
+    if (CFD_UNLIKELY(ctx == nullptr || ctx->disabled)) {
+        return false;
+    }
+    return ctx->has_anchored_global || (frame != nullptr && frame->chain_has_anchored);
 }
 
 void cfd_ignore_frame_ref(cfd_ignore_frame_t *f) {
@@ -1197,19 +1218,26 @@ static void frame_finalize_links(cfd_ignore_frame_t *f) {
 
     bool own_neg = f->fdignore.has_negation || f->ignore.has_negation ||
                    f->gitignore.has_negation || f->git_exclude.has_negation;
+    bool own_anchored = f->fdignore.has_anchored || f->ignore.has_anchored ||
+                        f->gitignore.has_anchored || f->git_exclude.has_anchored;
     if (f->is_git_root) {
         bool anc_neg = false;
-        for (const cfd_ignore_frame_t *it = f->top_fdignore; it != nullptr && !anc_neg;
-             it = it->prev_fdignore) {
-            anc_neg = it->fdignore.has_negation;
+        bool anc_anchored = false;
+        for (const cfd_ignore_frame_t *it = f->top_fdignore;
+             it != nullptr && !(anc_neg && anc_anchored); it = it->prev_fdignore) {
+            anc_neg = anc_neg || it->fdignore.has_negation;
+            anc_anchored = anc_anchored || it->fdignore.has_anchored;
         }
-        for (const cfd_ignore_frame_t *it = f->top_ignore; it != nullptr && !anc_neg;
-             it = it->prev_ignore) {
-            anc_neg = it->ignore.has_negation;
+        for (const cfd_ignore_frame_t *it = f->top_ignore;
+             it != nullptr && !(anc_neg && anc_anchored); it = it->prev_ignore) {
+            anc_neg = anc_neg || it->ignore.has_negation;
+            anc_anchored = anc_anchored || it->ignore.has_anchored;
         }
         f->has_negation = own_neg || anc_neg;
+        f->chain_has_anchored = own_anchored || anc_anchored;
     } else {
         f->has_negation = own_neg || (p != nullptr && p->has_negation);
+        f->chain_has_anchored = own_anchored || (p != nullptr && p->chain_has_anchored);
     }
 }
 

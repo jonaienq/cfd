@@ -45,3 +45,7 @@ bool cfd_ignore_is_whitelisted(const cfd_ignore_ctx_t *ctx, const cfd_ignore_fra
 
 // Fast check if ignore engine is completely inactive (no -E excludes, no --ignore-file, and no_ignore=true)
 bool cfd_ignore_is_disabled(const cfd_ignore_ctx_t *ctx);
+
+// Returns true iff any active rule in `ctx` (excludes/global/ignore-files) or `frame`
+// (including its parent chain) is anchored and therefore inspects `rel_path` (not just basename `name`).
+bool cfd_ignore_needs_rel_path(const cfd_ignore_ctx_t *ctx, const cfd_ignore_frame_t *frame);

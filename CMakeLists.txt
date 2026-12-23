@@ -42,8 +42,10 @@ target_compile_options(cfd PRIVATE
     -Wstrict-prototypes
     -Wmissing-prototypes
     -Wundef
-    -Wno-gnu-zero-variadic-macro-arguments
 )
+if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+    target_compile_options(cfd PRIVATE -Wno-gnu-zero-variadic-macro-arguments)
+endif()
 
 if(CFD_USE_GETATTRLISTBULK)
     target_compile_definitions(cfd PRIVATE CFD_FORCE_GETATTRLISTBULK=1)
@@ -86,22 +88,37 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebI
         endif()
     endif()
     if(CFD_ENABLE_LTO)
-        target_compile_options(cfd PRIVATE -flto=full)
-        target_link_options(cfd PRIVATE -flto=full)
+        if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+            target_compile_options(cfd PRIVATE -flto=full)
+            target_link_options(cfd PRIVATE -flto=full)
+        else()
+            target_compile_options(cfd PRIVATE -flto=auto)
+            target_link_options(cfd PRIVATE -flto=auto)
+        endif()
     endif()
     if(APPLE AND CMAKE_BUILD_TYPE STREQUAL "Release")
         target_link_options(cfd PRIVATE -Wl,-dead_strip)
     endif()
 endif()
 
-# Clang IR PGO
+# Profile-Guided Optimization (Clang IR PGO / GCC PGO)
 if(CFD_PGO_GENERATE)
-    target_compile_options(cfd PRIVATE -fprofile-instr-generate)
-    target_link_options(cfd PRIVATE -fprofile-instr-generate)
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+        target_compile_options(cfd PRIVATE -fprofile-instr-generate)
+        target_link_options(cfd PRIVATE -fprofile-instr-generate)
+    else()
+        target_compile_options(cfd PRIVATE -fprofile-generate)
+        target_link_options(cfd PRIVATE -fprofile-generate)
+    endif()
     target_compile_definitions(cfd PRIVATE CFD_PGO_GENERATE=1)
 elseif(CFD_PGO_USE)
-    target_compile_options(cfd PRIVATE -fprofile-instr-use=${CFD_PGO_USE} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
-    target_link_options(cfd PRIVATE -fprofile-instr-use=${CFD_PGO_USE})
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+        target_compile_options(cfd PRIVATE -fprofile-instr-use=${CFD_PGO_USE} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
+        target_link_options(cfd PRIVATE -fprofile-instr-use=${CFD_PGO_USE})
+    else()
+        target_compile_options(cfd PRIVATE -fprofile-use=${CFD_PGO_USE} -fprofile-correction)
+        target_link_options(cfd PRIVATE -fprofile-use=${CFD_PGO_USE})
+    endif()
 endif()
 
 # Unit tests

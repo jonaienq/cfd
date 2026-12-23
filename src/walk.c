@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,8 +23,19 @@
 #include <sys/sysctl.h>
 #include <sys/vnode.h>
 extern ssize_t __getdirentries64(int fd, void *buf, size_t bufsize, off_t *position);
+// Private Darwin ulock syscalls (libSystem, stable ABI since macOS 10.12)
+constexpr uint32_t CFD_UL_COMPARE_AND_WAIT = 1u;
+constexpr uint32_t CFD_ULF_WAKE_ALL = 0x00000100u;
+constexpr uint32_t CFD_ULF_NO_ERRNO = 0x01000000u;
+extern int __ulock_wait(uint32_t operation, void *addr, uint64_t value, uint32_t timeout);
+extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
+#define CFD_HAVE_LINUX_IO_URING 0
 #elif defined(__linux__)
+#include <linux/futex.h>
+#include <linux/io_uring.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 struct cfd_linux_dirent64 {
     uint64_t d_ino;
     int64_t d_off;
@@ -31,6 +43,32 @@ struct cfd_linux_dirent64 {
     uint8_t d_type;
     char d_name[];
 };
+#if defined(CFD_ENABLE_LINUX_IO_URING) && defined(__NR_io_uring_setup) && \
+    defined(__NR_io_uring_enter)
+#define CFD_HAVE_LINUX_IO_URING 1
+constexpr uint32_t CFD_URING_ENTRIES = 64u;
+typedef struct {
+    int fd;
+    bool single_mmap;
+    void *sq_ring_ptr;
+    size_t sq_ring_sz;
+    void *cq_ring_ptr;
+    size_t cq_ring_sz;
+    struct io_uring_sqe *sqes;
+    size_t sqes_sz;
+    _Atomic uint32_t *sq_tail;
+    uint32_t sq_mask;
+    uint32_t *sq_array;
+    _Atomic uint32_t *cq_head;
+    _Atomic uint32_t *cq_tail;
+    uint32_t cq_mask;
+    struct io_uring_cqe *cqes;
+} cfd_uring_t;
+#else
+#define CFD_HAVE_LINUX_IO_URING 0
+#endif
+#else
+#define CFD_HAVE_LINUX_IO_URING 0
 #endif
 
 constexpr size_t CFD_DIR_BUF_SIZE = 32 * 1024; // 32 KiB page-aligned syscall buffer (2 Apple Silicon pages)
@@ -159,6 +197,13 @@ typedef struct {
     // Per-worker zero-copy output buffer & PCRE2 scratch
     cfd_outbuf_t outbuf;
     cfd_match_scratch_t match_scratch;
+
+#if CFD_HAVE_LINUX_IO_URING
+    // Lazily initialized per-worker io_uring for batched IORING_OP_STATX
+    cfd_uring_t uring;
+    bool uring_ready;
+    bool uring_failed;
+#endif
 } cfd_worker_t;
 
 typedef struct cfd_walk_ctx {
@@ -187,6 +232,7 @@ typedef struct cfd_walk_ctx {
     struct attrlist attr_list;
     bool use_getattrlistbulk;
 #elif defined(__linux__)
+    uint32_t statx_mask;
     _Atomic int use_noatime;
 #endif
 
@@ -203,15 +249,71 @@ typedef struct cfd_walk_ctx {
     alignas(CFD_CACHE_LINE) _Atomic int32_t pinned_fds;
     alignas(CFD_CACHE_LINE) _Atomic int done_flag;
     alignas(CFD_CACHE_LINE) _Atomic uint32_t sleeping_count;
+    alignas(CFD_CACHE_LINE) _Atomic uint32_t park_seq;
     alignas(CFD_CACHE_LINE) _Atomic int had_error;
 
-    alignas(CFD_CACHE_LINE) pthread_mutex_t sleep_mu;
-    pthread_cond_t sleep_cv;
+    alignas(CFD_CACHE_LINE) pthread_mutex_t spawn_mu;
 } cfd_walk_ctx_t;
 
 // -----------------------------------------------------------------------------
 // Low-level helpers
 // -----------------------------------------------------------------------------
+
+CFD_INLINE void cpu_relax(void) {
+#if defined(__aarch64__) || defined(__arm64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("pause" ::: "memory");
+#endif
+}
+
+#if defined(__linux__)
+CFD_INLINE void futex_wait(_Atomic uint32_t *addr, uint32_t expected) {
+    (void)syscall(SYS_futex, (void *)addr, FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
+}
+
+CFD_INLINE void futex_wake_one(_Atomic uint32_t *addr) {
+    (void)syscall(SYS_futex, (void *)addr, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+}
+
+CFD_INLINE void futex_wake_all(_Atomic uint32_t *addr) {
+    (void)syscall(SYS_futex, (void *)addr, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+}
+
+// O(1) Linux getdents64 filename length: d_reclen is 8-byte aligned with 1..8 trailing '\0' bytes
+// Linux getdents64 does not zero-fill alignment padding bytes after the first NUL;
+// use glibc's SIMD-vectorized strlen() directly.
+CFD_INLINE uint32_t linux_dirent_namelen(const char *name, uint16_t d_reclen) {
+    constexpr size_t name_off = offsetof(struct cfd_linux_dirent64, d_name);
+    if (CFD_UNLIKELY((size_t)d_reclen <= name_off)) {
+        return 0;
+    }
+    return (uint32_t)strlen(name);
+}
+#elif defined(__APPLE__)
+CFD_INLINE void futex_wait(_Atomic uint32_t *addr, uint32_t expected) {
+    (void)__ulock_wait(CFD_UL_COMPARE_AND_WAIT | CFD_ULF_NO_ERRNO, (void *)addr, (uint64_t)expected,
+                       0);
+}
+
+CFD_INLINE void futex_wake_one(_Atomic uint32_t *addr) {
+    (void)__ulock_wake(CFD_UL_COMPARE_AND_WAIT | CFD_ULF_NO_ERRNO, (void *)addr, 0);
+}
+
+CFD_INLINE void futex_wake_all(_Atomic uint32_t *addr) {
+    (void)__ulock_wake(CFD_UL_COMPARE_AND_WAIT | CFD_ULF_WAKE_ALL | CFD_ULF_NO_ERRNO, (void *)addr,
+                       0);
+}
+#else
+CFD_INLINE void futex_wait(_Atomic uint32_t *addr, uint32_t expected) {
+    (void)addr;
+    (void)expected;
+    sched_yield();
+}
+
+CFD_INLINE void futex_wake_one(_Atomic uint32_t *addr) { (void)addr; }
+CFD_INLINE void futex_wake_all(_Atomic uint32_t *addr) { (void)addr; }
+#endif
 
 CFD_INLINE uint64_t monotonic_ns(void) {
     struct timespec ts;
@@ -524,15 +626,15 @@ static bool check_dir_is_empty(cfd_walk_ctx_t *ctx, int parent_fd, const char *n
             break;
         }
         size_t off = 0;
-        while (off < (size_t)n) {
+        while (off + offsetof(struct cfd_linux_dirent64, d_name) <= (size_t)n) {
             struct cfd_linux_dirent64 de;
-            memcpy(&de, small_buf + off, sizeof(de));
-            if (de.d_reclen == 0) {
+            memcpy(&de, small_buf + off, offsetof(struct cfd_linux_dirent64, d_name));
+            if (CFD_UNLIKELY(de.d_reclen == 0 || off + de.d_reclen > (size_t)n)) {
                 break;
             }
             const char *en = small_buf + off + offsetof(struct cfd_linux_dirent64, d_name);
-            uint32_t elen = (uint32_t)strlen(en);
-            if (!is_dot_or_dotdot(en, elen)) {
+            uint32_t elen = linux_dirent_namelen(en, de.d_reclen);
+            if (elen > 0 && !is_dot_or_dotdot(en, elen)) {
                 empty = false;
                 break;
             }
@@ -634,10 +736,231 @@ static bool dir_has_ignore_contain(const cfd_walk_ctx_t *ctx, int parent_fd, con
 }
 
 // -----------------------------------------------------------------------------
+// Linux minimal-mask statx & raw io_uring batched IORING_OP_STATX (zero liburing)
+// -----------------------------------------------------------------------------
+
+#if defined(__linux__)
+
+CFD_INLINE void statx_to_meta(const struct statx *stx, cfd_entry_meta_t *meta) {
+    if ((stx->stx_mask & STATX_TYPE) != 0) {
+        meta->kind = mode_to_kind((mode_t)stx->stx_mode);
+    }
+    if ((stx->stx_mask & STATX_SIZE) != 0) {
+        meta->size = (off_t)stx->stx_size;
+        meta->has_size = true;
+    }
+    if ((stx->stx_mask & STATX_MTIME) != 0) {
+        meta->mtime_sec = (int64_t)stx->stx_mtime.tv_sec;
+        meta->has_mtime = true;
+    }
+    if ((stx->stx_mask & (STATX_UID | STATX_GID)) != 0) {
+        meta->uid = (uid_t)stx->stx_uid;
+        meta->gid = (gid_t)stx->stx_gid;
+        meta->has_owner = true;
+    }
+    if ((stx->stx_mask & STATX_MODE) != 0) {
+        meta->access_mask = (uint32_t)stx->stx_mode;
+        meta->has_access = true;
+    }
+    if ((stx->stx_mask & STATX_INO) != 0) {
+        meta->dev = makedev(stx->stx_dev_major, stx->stx_dev_minor);
+        meta->ino = (ino_t)stx->stx_ino;
+        meta->has_dev_ino = true;
+    }
+}
+
+#if CFD_HAVE_LINUX_IO_URING
+
+CFD_COLD static bool cfd_uring_init(cfd_uring_t *u) {
+    memset(u, 0, sizeof(*u));
+    u->fd = -1;
+
+    struct io_uring_params p;
+    memset(&p, 0, sizeof(p));
+    int fd = (int)syscall(__NR_io_uring_setup, CFD_URING_ENTRIES, &p);
+    if (fd < 0) {
+        return false;
+    }
+    if (p.sq_entries < CFD_URING_ENTRIES || p.cq_entries < CFD_URING_ENTRIES) {
+        close(fd);
+        return false;
+    }
+
+    size_t sring_sz = (size_t)p.sq_off.array + (size_t)p.sq_entries * sizeof(uint32_t);
+    size_t cring_sz = (size_t)p.cq_off.cqes + (size_t)p.cq_entries * sizeof(struct io_uring_cqe);
+    bool single_mmap = (p.features & IORING_FEAT_SINGLE_MMAP) != 0;
+    if (single_mmap) {
+        if (cring_sz > sring_sz) {
+            sring_sz = cring_sz;
+        }
+        cring_sz = sring_sz;
+    }
+
+    void *sq_ptr = mmap(nullptr, sring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd,
+                        IORING_OFF_SQ_RING);
+    if (sq_ptr == MAP_FAILED) {
+        close(fd);
+        return false;
+    }
+
+    void *cq_ptr = sq_ptr;
+    if (!single_mmap) {
+        cq_ptr = mmap(nullptr, cring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd,
+                      IORING_OFF_CQ_RING);
+        if (cq_ptr == MAP_FAILED) {
+            munmap(sq_ptr, sring_sz);
+            close(fd);
+            return false;
+        }
+    }
+
+    size_t sqes_sz = (size_t)p.sq_entries * sizeof(struct io_uring_sqe);
+    void *sqes_ptr = mmap(nullptr, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd,
+                          IORING_OFF_SQES);
+    if (sqes_ptr == MAP_FAILED) {
+        if (!single_mmap) {
+            munmap(cq_ptr, cring_sz);
+        }
+        munmap(sq_ptr, sring_sz);
+        close(fd);
+        return false;
+    }
+
+    uint8_t *sq_base = (uint8_t *)sq_ptr;
+    uint8_t *cq_base = (uint8_t *)cq_ptr;
+
+    u->fd = fd;
+    u->single_mmap = single_mmap;
+    u->sq_ring_ptr = sq_ptr;
+    u->sq_ring_sz = sring_sz;
+    u->cq_ring_ptr = cq_ptr;
+    u->cq_ring_sz = cring_sz;
+    u->sqes = (struct io_uring_sqe *)sqes_ptr;
+    u->sqes_sz = sqes_sz;
+
+    u->sq_tail = (_Atomic uint32_t *)(void *)(sq_base + p.sq_off.tail);
+    u->sq_mask = *(const uint32_t *)(const void *)(sq_base + p.sq_off.ring_mask);
+    u->sq_array = (uint32_t *)(void *)(sq_base + p.sq_off.array);
+
+    u->cq_head = (_Atomic uint32_t *)(void *)(cq_base + p.cq_off.head);
+    u->cq_tail = (_Atomic uint32_t *)(void *)(cq_base + p.cq_off.tail);
+    u->cq_mask = *(const uint32_t *)(const void *)(cq_base + p.cq_off.ring_mask);
+    u->cqes = (struct io_uring_cqe *)(void *)(cq_base + p.cq_off.cqes);
+    return true;
+}
+
+CFD_COLD static void cfd_uring_destroy(cfd_uring_t *u) {
+    if (u->sqes != nullptr) {
+        munmap(u->sqes, u->sqes_sz);
+        u->sqes = nullptr;
+    }
+    if (!u->single_mmap && u->cq_ring_ptr != nullptr) {
+        munmap(u->cq_ring_ptr, u->cq_ring_sz);
+        u->cq_ring_ptr = nullptr;
+    }
+    if (u->sq_ring_ptr != nullptr) {
+        munmap(u->sq_ring_ptr, u->sq_ring_sz);
+        u->sq_ring_ptr = nullptr;
+    }
+    if (u->fd >= 0) {
+        close(u->fd);
+        u->fd = -1;
+    }
+}
+
+CFD_INLINE bool worker_ensure_uring(cfd_worker_t *w) {
+    if (CFD_LIKELY(w->uring_ready)) {
+        return true;
+    }
+    if (CFD_UNLIKELY(w->uring_failed)) {
+        return false;
+    }
+    if (cfd_uring_init(&w->uring)) {
+        w->uring_ready = true;
+        return true;
+    }
+    w->uring_failed = true;
+    return false;
+}
+
+static bool cfd_uring_statx_batch(cfd_uring_t *u, int dirfd, const char *const *names,
+                                  uint32_t count, int flags, uint32_t mask, struct statx *out_stx,
+                                  int *out_rc) {
+    if (CFD_UNLIKELY(count == 0 || count > CFD_URING_ENTRIES)) {
+        return false;
+    }
+    uint32_t tail = atomic_load_explicit(u->sq_tail, memory_order_relaxed);
+    for (uint32_t i = 0; i < count; ++i) {
+        out_rc[i] = -EIO;
+        uint32_t idx = tail & u->sq_mask;
+        struct io_uring_sqe *sqe = &u->sqes[idx];
+        memset(sqe, 0, sizeof(*sqe));
+        sqe->opcode = IORING_OP_STATX;
+        sqe->fd = dirfd;
+        sqe->addr = (uint64_t)(uintptr_t)names[i];
+        sqe->len = mask;
+        sqe->statx_flags = (uint32_t)flags;
+        sqe->off = (uint64_t)(uintptr_t)&out_stx[i];
+        sqe->user_data = (uint64_t)i;
+        u->sq_array[idx] = idx;
+        tail++;
+    }
+    atomic_store_explicit(u->sq_tail, tail, memory_order_release);
+
+    uint32_t submitted = 0;
+    uint32_t completed = 0;
+    bool submit_ok = true;
+    while (completed < (submit_ok ? count : submitted)) {
+        uint32_t to_submit = submit_ok ? (count - submitted) : 0u;
+        uint32_t target = submit_ok ? count : submitted;
+        uint32_t min_complete = target - completed;
+        long ret = syscall(__NR_io_uring_enter, u->fd, to_submit, min_complete,
+                           IORING_ENTER_GETEVENTS, nullptr, (size_t)0);
+        if (ret > 0) {
+            submitted += (uint32_t)ret;
+        } else if (ret < 0) {
+            if (errno != EINTR && errno != EAGAIN && errno != EBUSY) {
+                submit_ok = false;
+                if (submitted == completed) {
+                    break;
+                }
+            }
+        }
+
+        uint32_t head = atomic_load_explicit(u->cq_head, memory_order_relaxed);
+        uint32_t ctail = atomic_load_explicit(u->cq_tail, memory_order_acquire);
+        while (head != ctail) {
+            const struct io_uring_cqe *cqe = &u->cqes[head & u->cq_mask];
+            if (CFD_LIKELY(cqe->user_data < count)) {
+                out_rc[cqe->user_data] = cqe->res;
+            }
+            head++;
+            completed++;
+        }
+        atomic_store_explicit(u->cq_head, head, memory_order_release);
+    }
+    return (completed == count);
+}
+
+#endif // CFD_HAVE_LINUX_IO_URING
+#endif // __linux__
+
+// -----------------------------------------------------------------------------
 // Entry filtering & emission (hot path)
 // -----------------------------------------------------------------------------
 
-static bool populate_stat_meta(int dirfd, const char *name, bool follow, cfd_entry_meta_t *meta) {
+static bool populate_stat_meta(const cfd_walk_ctx_t *ctx, int dirfd, const char *name, bool follow,
+                               cfd_entry_meta_t *meta) {
+#if defined(__linux__)
+    struct statx stx;
+    int flags = (follow ? 0 : AT_SYMLINK_NOFOLLOW) | AT_STATX_DONT_SYNC;
+    if (statx(dirfd, name, flags, ctx->statx_mask, &stx) != 0) {
+        return false;
+    }
+    statx_to_meta(&stx, meta);
+    return true;
+#else
+    (void)ctx;
     struct stat st;
     if (fstatat(dirfd, name, &st, follow ? 0 : AT_SYMLINK_NOFOLLOW) != 0) {
         return false;
@@ -655,6 +978,143 @@ static bool populate_stat_meta(int dirfd, const char *name, bool follow, cfd_ent
     meta->has_owner = true;
     meta->has_access = true;
     meta->has_dev_ino = true;
+    return true;
+#endif
+}
+
+CFD_INLINE void build_ignore_rel_path(cfd_worker_t *w, const char *dir_path, uint32_t dir_path_len,
+                                      uint32_t rel_offset, const char *name, uint32_t nlen,
+                                      const cfd_ignore_ctx_t *ignore_ctx,
+                                      const cfd_ignore_frame_t *frame, const char **entry_rel_out,
+                                      size_t *entry_rel_len_out) {
+    *entry_rel_out = name;
+    *entry_rel_len_out = nlen;
+    uint32_t dir_rel_len = (dir_path_len > rel_offset) ? (dir_path_len - rel_offset) : 0;
+    if (CFD_UNLIKELY(dir_rel_len > 0 && cfd_ignore_needs_rel_path(ignore_ctx, frame))) {
+        const char *dir_rel = dir_path + rel_offset;
+        size_t need = (size_t)dir_rel_len + 1u + (size_t)nlen + 1u;
+        if (CFD_LIKELY(ensure_buf(&w->tmp_path, &w->tmp_path_cap, need))) {
+            memcpy(w->tmp_path, dir_rel, dir_rel_len);
+            w->tmp_path[dir_rel_len] = '/';
+            memcpy(w->tmp_path + dir_rel_len + 1, name, nlen);
+            w->tmp_path[dir_rel_len + 1 + nlen] = '\0';
+            *entry_rel_out = w->tmp_path;
+            *entry_rel_len_out = (size_t)dir_rel_len + 1u + (size_t)nlen;
+        }
+    }
+}
+
+static void build_match_full_path(const cfd_walk_ctx_t *ctx, cfd_worker_t *w, const char *dir_path,
+                                  uint32_t dir_path_len, const char *name, uint32_t nlen,
+                                  const char **target_out, size_t *tlen_out) {
+    bool is_abs = (dir_path_len > 0 && dir_path[0] == '/');
+    const char *rel_dir = dir_path;
+    uint32_t rel_dir_len = dir_path_len;
+    if (!is_abs) {
+        if (rel_dir_len == 1 && rel_dir[0] == '.') {
+            rel_dir = "";
+            rel_dir_len = 0;
+        } else if (rel_dir_len >= 2 && rel_dir[0] == '.' && rel_dir[1] == '/') {
+            rel_dir += 2;
+            rel_dir_len -= 2;
+        }
+    }
+    bool cwd_sep = (!is_abs && ctx->cwd_len > 0 && ctx->cwd[ctx->cwd_len - 1] != '/');
+    bool dir_sep = (rel_dir_len > 0 && rel_dir[rel_dir_len - 1] != '/');
+    size_t base_len = is_abs ? 0u : (ctx->cwd_len + (cwd_sep ? 1u : 0u));
+    size_t need = base_len + (size_t)rel_dir_len + (dir_sep ? 1u : 0u) + (size_t)nlen + 1u;
+    if (CFD_LIKELY(ensure_buf(&w->tmp_path, &w->tmp_path_cap, need))) {
+        char *p = w->tmp_path;
+        if (!is_abs && ctx->cwd_len > 0) {
+            memcpy(p, ctx->cwd, ctx->cwd_len);
+            p += ctx->cwd_len;
+            if (cwd_sep) {
+                *p++ = '/';
+            }
+        }
+        if (rel_dir_len > 0) {
+            memcpy(p, rel_dir, rel_dir_len);
+            p += rel_dir_len;
+            if (dir_sep) {
+                *p++ = '/';
+            }
+        }
+        memcpy(p, name, nlen);
+        p += nlen;
+        *p = '\0';
+        *target_out = w->tmp_path;
+        *tlen_out = (size_t)(p - w->tmp_path);
+    }
+}
+
+static bool eval_meta_filters(cfd_walk_ctx_t *ctx, int dirfd, const char *name,
+                              const cfd_entry_meta_t *meta) {
+    const cfd_config_t *cfg = ctx->cfg;
+
+    if (cfg->num_size_filters > 0) {
+        uint64_t sz = meta->size > 0 ? (uint64_t)meta->size : 0;
+        for (size_t i = 0; i < cfg->num_size_filters; ++i) {
+            const cfd_size_filter_t *sf = &cfg->size_filters[i];
+            if (sf->op == CFD_SIZE_EQ && sz != sf->bytes) {
+                return false;
+            }
+            if (sf->op == CFD_SIZE_GT && sz < sf->bytes) {
+                return false;
+            }
+            if (sf->op == CFD_SIZE_LT && sz > sf->bytes) {
+                return false;
+            }
+        }
+    }
+
+    if (cfg->has_changed_within && meta->mtime_sec < cfg->changed_within_sec) {
+        return false;
+    }
+    if (cfg->has_changed_before && meta->mtime_sec > cfg->changed_before_sec) {
+        return false;
+    }
+
+    if (cfg->has_owner) {
+        if (cfg->owner.has_uid) {
+            bool eq = ((uint32_t)meta->uid == cfg->owner.uid);
+            if (cfg->owner.negate_uid ? eq : !eq) {
+                return false;
+            }
+        }
+        if (cfg->owner.has_gid) {
+            bool eq = ((uint32_t)meta->gid == cfg->owner.gid);
+            if (cfg->owner.negate_gid ? eq : !eq) {
+                return false;
+            }
+        }
+    }
+
+    // -t x refines regular files using effective user executability (gated by mode bits
+    // when already fetched via getattrlistbulk or statx -> 0 syscalls on non-executable files)
+    if (ctx->want_exec && meta->kind == CFD_OBJ_FILE) {
+        if (meta->has_access && (meta->access_mask & 0111u) == 0) {
+            return false;
+        }
+        if (faccessat(dirfd, name, X_OK, AT_EACCESS) != 0) {
+            return false;
+        }
+    }
+
+    // -t e refines regular files and directories (leaves other unioned types like symlinks)
+    if (ctx->want_empty && (meta->kind == CFD_OBJ_FILE || meta->kind == CFD_OBJ_DIR)) {
+        if (meta->kind == CFD_OBJ_FILE) {
+            if (meta->size != 0) {
+                return false;
+            }
+        } else if (meta->has_dir_count) {
+            if (meta->dir_entry_count != 0) {
+                return false;
+            }
+        } else if (!check_dir_is_empty(ctx, dirfd, name)) {
+            return false;
+        }
+    }
+
     return true;
 }
 
@@ -678,24 +1138,13 @@ static void handle_entry(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int dirfd, const 
             return;
         }
         if (CFD_UNLIKELY(meta->kind == CFD_OBJ_UNKNOWN)) {
-            (void)populate_stat_meta(dirfd, name, cfg->follow_symlinks, meta);
+            (void)populate_stat_meta(ctx, dirfd, name, cfg->follow_symlinks, meta);
         }
         bool dot_is_dir = (meta->kind == CFD_OBJ_DIR);
-        const char *dir_rel = (dir_path_len > rel_offset) ? (dir_path + rel_offset) : "";
-        uint32_t dir_rel_len = (dir_path_len > rel_offset) ? (dir_path_len - rel_offset) : 0;
-        const char *entry_rel = name;
-        size_t entry_rel_len = nlen;
-        if (dir_rel_len > 0) {
-            size_t need = (size_t)dir_rel_len + 1u + (size_t)nlen + 1u;
-            if (CFD_LIKELY(ensure_buf(&w->tmp_path, &w->tmp_path_cap, need))) {
-                memcpy(w->tmp_path, dir_rel, dir_rel_len);
-                w->tmp_path[dir_rel_len] = '/';
-                memcpy(w->tmp_path + dir_rel_len + 1, name, nlen);
-                w->tmp_path[dir_rel_len + 1 + nlen] = '\0';
-                entry_rel = w->tmp_path;
-                entry_rel_len = (size_t)dir_rel_len + 1u + (size_t)nlen;
-            }
-        }
+        const char *entry_rel = nullptr;
+        size_t entry_rel_len = 0;
+        build_ignore_rel_path(w, dir_path, dir_path_len, rel_offset, name, nlen, ctx->ignore_ctx,
+                              frame, &entry_rel, &entry_rel_len);
         if (!cfd_ignore_is_whitelisted(ctx->ignore_ctx, frame, entry_rel, entry_rel_len, name, nlen,
                                        dot_is_dir)) {
             return;
@@ -704,11 +1153,11 @@ static void handle_entry(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int dirfd, const 
 
     // 3. Resolve unknown d_type or symlink targets if -L is active
     if (CFD_UNLIKELY(meta->kind == CFD_OBJ_UNKNOWN)) {
-        (void)populate_stat_meta(dirfd, name, cfg->follow_symlinks, meta);
+        (void)populate_stat_meta(ctx, dirfd, name, cfg->follow_symlinks, meta);
     } else if (CFD_UNLIKELY(cfg->follow_symlinks && meta->kind == CFD_OBJ_SYMLINK)) {
         // Resolve symlink target; if dangling, keep CFD_OBJ_SYMLINK
         cfd_entry_meta_t target_meta = {0};
-        if (populate_stat_meta(dirfd, name, true, &target_meta)) {
+        if (populate_stat_meta(ctx, dirfd, name, true, &target_meta)) {
             target_meta.is_mountpoint = true; // Target may live on another filesystem
             *meta = target_meta;
         }
@@ -718,21 +1167,10 @@ static void handle_entry(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int dirfd, const 
 
     // 4. Ignore check (skipped completely when ignore_disabled; frame may be nullptr for -I -E)
     if (!ctx->ignore_disabled) {
-        const char *dir_rel = (dir_path_len > rel_offset) ? (dir_path + rel_offset) : "";
-        uint32_t dir_rel_len = (dir_path_len > rel_offset) ? (dir_path_len - rel_offset) : 0;
-        const char *entry_rel = name;
-        size_t entry_rel_len = nlen;
-        if (dir_rel_len > 0) {
-            size_t need = (size_t)dir_rel_len + 1u + (size_t)nlen + 1u;
-            if (CFD_LIKELY(ensure_buf(&w->tmp_path, &w->tmp_path_cap, need))) {
-                memcpy(w->tmp_path, dir_rel, dir_rel_len);
-                w->tmp_path[dir_rel_len] = '/';
-                memcpy(w->tmp_path + dir_rel_len + 1, name, nlen);
-                w->tmp_path[dir_rel_len + 1 + nlen] = '\0';
-                entry_rel = w->tmp_path;
-                entry_rel_len = (size_t)dir_rel_len + 1u + (size_t)nlen;
-            }
-        }
+        const char *entry_rel = nullptr;
+        size_t entry_rel_len = 0;
+        build_ignore_rel_path(w, dir_path, dir_path_len, rel_offset, name, nlen, ctx->ignore_ctx,
+                              frame, &entry_rel, &entry_rel_len);
         if (cfd_ignore_is_ignored(ctx->ignore_ctx, frame, entry_rel, entry_rel_len, name, nlen,
                                   is_dir)) {
             return;
@@ -780,44 +1218,7 @@ static void handle_entry(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int dirfd, const 
         const char *target = name;
         size_t tlen = nlen;
         if (CFD_UNLIKELY(cfg->full_path)) {
-            bool is_abs = (dir_path_len > 0 && dir_path[0] == '/');
-            const char *rel_dir = dir_path;
-            uint32_t rel_dir_len = dir_path_len;
-            if (!is_abs) {
-                if (rel_dir_len == 1 && rel_dir[0] == '.') {
-                    rel_dir = "";
-                    rel_dir_len = 0;
-                } else if (rel_dir_len >= 2 && rel_dir[0] == '.' && rel_dir[1] == '/') {
-                    rel_dir += 2;
-                    rel_dir_len -= 2;
-                }
-            }
-            bool cwd_sep = (!is_abs && ctx->cwd_len > 0 && ctx->cwd[ctx->cwd_len - 1] != '/');
-            bool dir_sep = (rel_dir_len > 0 && rel_dir[rel_dir_len - 1] != '/');
-            size_t base_len = is_abs ? 0u : (ctx->cwd_len + (cwd_sep ? 1u : 0u));
-            size_t need = base_len + (size_t)rel_dir_len + (dir_sep ? 1u : 0u) + (size_t)nlen + 1u;
-            if (CFD_LIKELY(ensure_buf(&w->tmp_path, &w->tmp_path_cap, need))) {
-                char *p = w->tmp_path;
-                if (!is_abs && ctx->cwd_len > 0) {
-                    memcpy(p, ctx->cwd, ctx->cwd_len);
-                    p += ctx->cwd_len;
-                    if (cwd_sep) {
-                        *p++ = '/';
-                    }
-                }
-                if (rel_dir_len > 0) {
-                    memcpy(p, rel_dir, rel_dir_len);
-                    p += rel_dir_len;
-                    if (dir_sep) {
-                        *p++ = '/';
-                    }
-                }
-                memcpy(p, name, nlen);
-                p += nlen;
-                *p = '\0';
-                target = w->tmp_path;
-                tlen = (size_t)(p - w->tmp_path);
-            }
+            build_match_full_path(ctx, w, dir_path, dir_path_len, name, nlen, &target, &tlen);
         }
         if (!cfd_matcher_match(ctx->matcher, target, tlen, &w->match_scratch)) {
             matched = false;
@@ -840,76 +1241,12 @@ static void handle_entry(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int dirfd, const 
             need_stat = true;
         }
         if (need_stat) {
-            if (!populate_stat_meta(dirfd, name, cfg->follow_symlinks, meta)) {
+            if (!populate_stat_meta(ctx, dirfd, name, cfg->follow_symlinks, meta)) {
                 matched = false;
             }
         }
-
-        if (matched && cfg->num_size_filters > 0) {
-            uint64_t sz = meta->size > 0 ? (uint64_t)meta->size : 0;
-            for (size_t i = 0; i < cfg->num_size_filters; ++i) {
-                const cfd_size_filter_t *sf = &cfg->size_filters[i];
-                if (sf->op == CFD_SIZE_EQ && sz != sf->bytes) {
-                    matched = false;
-                    break;
-                }
-                if (sf->op == CFD_SIZE_GT && sz < sf->bytes) {
-                    matched = false;
-                    break;
-                }
-                if (sf->op == CFD_SIZE_LT && sz > sf->bytes) {
-                    matched = false;
-                    break;
-                }
-            }
-        }
-
-        if (matched && cfg->has_changed_within && meta->mtime_sec < cfg->changed_within_sec) {
+        if (matched && !eval_meta_filters(ctx, dirfd, name, meta)) {
             matched = false;
-        }
-        if (matched && cfg->has_changed_before && meta->mtime_sec > cfg->changed_before_sec) {
-            matched = false;
-        }
-
-        if (matched && cfg->has_owner) {
-            if (cfg->owner.has_uid) {
-                bool eq = ((uint32_t)meta->uid == cfg->owner.uid);
-                if (cfg->owner.negate_uid ? eq : !eq) {
-                    matched = false;
-                }
-            }
-            if (matched && cfg->owner.has_gid) {
-                bool eq = ((uint32_t)meta->gid == cfg->owner.gid);
-                if (cfg->owner.negate_gid ? eq : !eq) {
-                    matched = false;
-                }
-            }
-        }
-
-        // -t x refines regular files using effective user executability (gated by mode bits
-        // when already fetched via getattrlistbulk -> 0 syscalls on non-executable files)
-        if (matched && ctx->want_exec && meta->kind == CFD_OBJ_FILE) {
-            if (meta->has_access && (meta->access_mask & 0111u) == 0) {
-                matched = false;
-            } else if (faccessat(dirfd, name, X_OK, AT_EACCESS) != 0) {
-                matched = false;
-            }
-        }
-
-        // -t e refines regular files and directories (leaves other unioned types like symlinks)
-        if (matched && ctx->want_empty &&
-            (meta->kind == CFD_OBJ_FILE || meta->kind == CFD_OBJ_DIR)) {
-            if (meta->kind == CFD_OBJ_FILE) {
-                if (meta->size != 0) {
-                    matched = false;
-                }
-            } else if (meta->has_dir_count) {
-                if (meta->dir_entry_count != 0) {
-                    matched = false;
-                }
-            } else if (!check_dir_is_empty(ctx, dirfd, name)) {
-                matched = false;
-            }
         }
     }
 
@@ -1517,12 +1854,100 @@ static void read_dir_darwin_dirent(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int dir
 
 #elif defined(__linux__)
 
+typedef struct {
+    const char *name;
+    uint32_t nlen;
+    cfd_obj_kind_t kind;
+} cfd_linux_cand_t;
+
+__attribute__((noinline)) static void
+flush_linux_meta_batch(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int dirfd, const char *dir_path,
+                       uint32_t dir_path_len, bool can_descend, const cfd_linux_cand_t *cands,
+                       const char *const *cand_names, uint32_t count) {
+    if (count == 0 ||
+        CFD_UNLIKELY(atomic_load_explicit(ctx->stop_flag, memory_order_relaxed) != 0)) {
+        return;
+    }
+
+    const cfd_config_t *cfg = ctx->cfg;
+    const int statx_flags = AT_SYMLINK_NOFOLLOW | AT_STATX_DONT_SYNC;
+    const bool only_exec = ctx->want_exec && cfg->num_size_filters == 0 &&
+                           !cfg->has_changed_within && !cfg->has_changed_before &&
+                           !cfg->has_owner && !ctx->want_empty;
+
+    struct statx stx_buf[64];
+    int rc_buf[64];
+    bool have_statx = false;
+
+#if CFD_HAVE_LINUX_IO_URING
+    if (count >= 4 && worker_ensure_uring(w)) {
+        if (cfd_uring_statx_batch(&w->uring, dirfd, cand_names, count, statx_flags,
+                                  ctx->statx_mask, stx_buf, rc_buf)) {
+            have_statx = true;
+        } else {
+            w->uring_failed = true;
+        }
+    }
+#else
+    (void)cand_names;
+#endif
+
+    if (!have_statx && !only_exec) {
+        for (uint32_t i = 0; i < count; ++i) {
+            rc_buf[i] =
+                (statx(dirfd, cands[i].name, statx_flags, ctx->statx_mask, &stx_buf[i]) == 0) ? 0
+                                                                                              : -1;
+        }
+        have_statx = true;
+    }
+
+    for (uint32_t i = 0; i < count; ++i) {
+        if (CFD_UNLIKELY(atomic_load_explicit(ctx->stop_flag, memory_order_relaxed) != 0)) {
+            break;
+        }
+        cfd_entry_meta_t meta = {0};
+        meta.kind = cands[i].kind;
+        bool matched = true;
+
+        if (have_statx) {
+            if (CFD_UNLIKELY(rc_buf[i] != 0)) {
+                matched = false;
+            } else {
+                statx_to_meta(&stx_buf[i], &meta);
+            }
+        }
+        bool is_dir = (meta.kind == CFD_OBJ_DIR);
+
+        if (matched && !eval_meta_filters(ctx, dirfd, cands[i].name, &meta)) {
+            matched = false;
+        }
+
+        if (matched) {
+            cfd_output_emit(ctx->out, &w->outbuf, dirfd, dir_path, dir_path_len, cands[i].name,
+                            cands[i].nlen, is_dir, &w->match_scratch);
+        }
+
+        if (is_dir && can_descend && !(cfg->prune && matched)) {
+            (void)worker_push_sub(w, cands[i].name, cands[i].nlen, meta.has_dev_ino, meta.dev,
+                                  meta.ino, false, 0, false);
+        }
+    }
+}
+
 static void parse_linux_dents_chunk(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int dirfd,
                                     const char *buf, size_t nbytes, bool prescan_only,
                                     cfd_prescan_t *ps, const char *dir_path, uint32_t dir_path_len,
                                     uint32_t rel_offset, uint32_t child_depth, bool can_emit_depth,
                                     bool can_descend, const cfd_ignore_frame_t *frame,
                                     const cfd_ancestor_t *ancestors) {
+    const cfd_config_t *cfg = ctx->cfg;
+    const bool batch_meta = !prescan_only && ctx->need_meta && !cfg->follow_symlinks &&
+                            !cfg->list_details && can_emit_depth;
+
+    cfd_linux_cand_t cands[64];
+    const char *cand_names[64];
+    uint32_t cand_count = 0;
+
     size_t off = 0;
     while (off + offsetof(struct cfd_linux_dirent64, d_name) <= nbytes) {
         struct cfd_linux_dirent64 de;
@@ -1531,26 +1956,138 @@ static void parse_linux_dents_chunk(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int di
             break;
         }
         const char *name = buf + off + offsetof(struct cfd_linux_dirent64, d_name);
-        uint32_t nlen = (uint32_t)strlen(name);
         off += de.d_reclen;
 
+        if (prescan_only) {
+            // Fast prescan: 99.9% of entries don't start with '.' — skip strlen() completely!
+            if (CFD_UNLIKELY(name[0] == '.' || cfg->num_ignore_contain > 0)) {
+                uint32_t nlen = linux_dirent_namelen(name, de.d_reclen);
+                if (nlen > 0) {
+                    prescan_check_name(ctx, name, nlen, ps);
+                }
+            }
+            continue;
+        }
+
+        uint32_t nlen = linux_dirent_namelen(name, de.d_reclen);
         if (CFD_UNLIKELY(nlen == 0)) {
             continue;
         }
 
-        if (prescan_only) {
-            prescan_check_name(ctx, name, nlen, ps);
+        if (CFD_UNLIKELY(atomic_load_explicit(ctx->stop_flag, memory_order_relaxed) != 0)) {
+            return;
+        }
+
+        if (!batch_meta || CFD_UNLIKELY(de.d_type == DT_UNKNOWN)) {
+            cfd_entry_meta_t meta = {0};
+            meta.kind = dtype_to_kind(de.d_type);
+            handle_entry(ctx, w, dirfd, dir_path, dir_path_len, rel_offset, child_depth,
+                         can_emit_depth, can_descend, frame, ancestors, name, nlen, &meta, false);
             continue;
         }
 
-        if (CFD_UNLIKELY(atomic_load_explicit(ctx->stop_flag, memory_order_relaxed) != 0)) {
-            break;
+        // Batched metadata fast path: run all cheap filters first, collect statx candidates
+        if (CFD_UNLIKELY(is_dot_or_dotdot(name, nlen))) {
+            continue;
         }
 
-        cfd_entry_meta_t meta = {0};
-        meta.kind = dtype_to_kind(de.d_type);
-        handle_entry(ctx, w, dirfd, dir_path, dir_path_len, rel_offset, child_depth, can_emit_depth,
-                     can_descend, frame, ancestors, name, nlen, &meta, false);
+        cfd_obj_kind_t kind = dtype_to_kind(de.d_type);
+        bool is_dir = (kind == CFD_OBJ_DIR);
+
+        if (!cfg->hidden && name[0] == '.') {
+            if (CFD_LIKELY(ctx->ignore_disabled ||
+                           !cfd_ignore_has_whitelist(ctx->ignore_ctx, frame))) {
+                continue;
+            }
+            const char *entry_rel = nullptr;
+            size_t entry_rel_len = 0;
+            build_ignore_rel_path(w, dir_path, dir_path_len, rel_offset, name, nlen,
+                                  ctx->ignore_ctx, frame, &entry_rel, &entry_rel_len);
+            if (!cfd_ignore_is_whitelisted(ctx->ignore_ctx, frame, entry_rel, entry_rel_len, name,
+                                           nlen, is_dir)) {
+                continue;
+            }
+        }
+
+        if (!ctx->ignore_disabled) {
+            const char *entry_rel = nullptr;
+            size_t entry_rel_len = 0;
+            build_ignore_rel_path(w, dir_path, dir_path_len, rel_offset, name, nlen,
+                                  ctx->ignore_ctx, frame, &entry_rel, &entry_rel_len);
+            if (cfd_ignore_is_ignored(ctx->ignore_ctx, frame, entry_rel, entry_rel_len, name, nlen,
+                                      is_dir)) {
+                continue;
+            }
+        }
+
+        if (CFD_UNLIKELY(is_dir && cfg->num_ignore_contain > 0)) {
+            if (dir_has_ignore_contain(ctx, dirfd, name, nlen)) {
+                continue;
+            }
+        }
+
+        bool matched = true;
+        if (ctx->base_type_mask != 0 &&
+            (cfd_obj_to_type_bit(kind) & ctx->base_type_mask) == 0) {
+            matched = false;
+        } else if (cfg->num_size_filters > 0 && kind != CFD_OBJ_FILE) {
+            matched = false;
+        }
+
+        if (matched && !cfd_matcher_ext_ok(ctx->matcher, name, nlen)) {
+            matched = false;
+        }
+
+        if (matched && !ctx->matcher->match_all) {
+            const char *target = name;
+            size_t tlen = nlen;
+            if (CFD_UNLIKELY(cfg->full_path)) {
+                build_match_full_path(ctx, w, dir_path, dir_path_len, name, nlen, &target, &tlen);
+            }
+            if (!cfd_matcher_match(ctx->matcher, target, tlen, &w->match_scratch)) {
+                matched = false;
+            }
+        }
+
+        if (!matched) {
+            if (is_dir && can_descend) {
+                (void)worker_push_sub(w, name, nlen, false, 0, 0, false, 0, false);
+            }
+            continue;
+        }
+
+        bool need_statx = (cfg->num_size_filters > 0) || cfg->has_changed_within ||
+                          cfg->has_changed_before || cfg->has_owner ||
+                          ((ctx->want_empty || ctx->want_exec) && kind == CFD_OBJ_FILE);
+        if (!need_statx) {
+            if (ctx->want_empty && is_dir && !check_dir_is_empty(ctx, dirfd, name)) {
+                matched = false;
+            }
+            if (matched) {
+                cfd_output_emit(ctx->out, &w->outbuf, dirfd, dir_path, dir_path_len, name, nlen,
+                                is_dir, &w->match_scratch);
+            }
+            if (is_dir && can_descend && !(cfg->prune && matched)) {
+                (void)worker_push_sub(w, name, nlen, false, 0, 0, false, 0, false);
+            }
+            continue;
+        }
+
+        cands[cand_count].name = name;
+        cands[cand_count].nlen = nlen;
+        cands[cand_count].kind = kind;
+        cand_names[cand_count] = name;
+        cand_count++;
+        if (cand_count == 64u) {
+            flush_linux_meta_batch(ctx, w, dirfd, dir_path, dir_path_len, can_descend, cands,
+                                   cand_names, cand_count);
+            cand_count = 0;
+        }
+    }
+
+    if (cand_count > 0) {
+        flush_linux_meta_batch(ctx, w, dirfd, dir_path, dir_path_len, can_descend, cands,
+                               cand_names, cand_count);
     }
 }
 
@@ -1628,7 +2165,7 @@ static void read_dir_linux_ultra_fast(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int 
                 }
             }
 
-            const uint32_t nlen = (uint32_t)strlen(name);
+            const uint32_t nlen = linux_dirent_namelen(name, de.d_reclen);
             unsigned char dt = de.d_type;
             cfd_obj_kind_t kind;
             bool is_dir;
@@ -1639,9 +2176,10 @@ static void read_dir_linux_ultra_fast(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int 
                 kind = CFD_OBJ_DIR;
                 is_dir = true;
             } else if (CFD_UNLIKELY(dt == DT_UNKNOWN)) {
-                struct stat st;
-                if (fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-                    kind = mode_to_kind(st.st_mode);
+                struct statx stx;
+                if (statx(dirfd, name, AT_SYMLINK_NOFOLLOW | AT_STATX_DONT_SYNC, STATX_TYPE,
+                          &stx) == 0) {
+                    kind = mode_to_kind((mode_t)stx.stx_mode);
                 } else {
                     kind = CFD_OBJ_UNKNOWN;
                 }
@@ -1839,6 +2377,20 @@ static void *worker_main(void *arg);
 static bool worker_init(cfd_worker_t *w, cfd_walk_ctx_t *ctx, uint32_t id, bool parallel);
 static void worker_destroy(cfd_worker_t *w, bool parallel);
 
+CFD_INLINE void wake_workers(cfd_walk_ctx_t *ctx, size_t count) {
+    atomic_thread_fence(memory_order_seq_cst);
+    uint32_t sleeping = atomic_load_explicit(&ctx->sleeping_count, memory_order_relaxed);
+    if (CFD_LIKELY(sleeping == 0)) {
+        return;
+    }
+    atomic_fetch_add_explicit(&ctx->park_seq, 1, memory_order_release);
+    if (count > 1 && sleeping > 1) {
+        futex_wake_all(&ctx->park_seq);
+    } else {
+        futex_wake_one(&ctx->park_seq);
+    }
+}
+
 CFD_COLD static void maybe_spawn_workers(cfd_walk_ctx_t *ctx, size_t pushed) {
     int64_t active = atomic_load_explicit(&ctx->active_jobs, memory_order_relaxed);
     if (active < 3 && pushed < 2) {
@@ -1849,10 +2401,10 @@ CFD_COLD static void maybe_spawn_workers(cfd_walk_ctx_t *ctx, size_t pushed) {
         return;
     }
 
-    pthread_mutex_lock(&ctx->sleep_mu);
+    pthread_mutex_lock(&ctx->spawn_mu);
     if (atomic_load_explicit(&ctx->done_flag, memory_order_acquire) != 0 ||
         atomic_load_explicit(ctx->stop_flag, memory_order_relaxed) != 0) {
-        pthread_mutex_unlock(&ctx->sleep_mu);
+        pthread_mutex_unlock(&ctx->spawn_mu);
         return;
     }
 
@@ -1885,7 +2437,7 @@ CFD_COLD static void maybe_spawn_workers(cfd_walk_ctx_t *ctx, size_t pushed) {
             }
         }
     }
-    pthread_mutex_unlock(&ctx->sleep_mu);
+    pthread_mutex_unlock(&ctx->spawn_mu);
 }
 
 static bool push_job(cfd_walk_ctx_t *ctx, cfd_worker_t *w, cfd_dir_job_t *job) {
@@ -1915,12 +2467,7 @@ static bool push_job(cfd_walk_ctx_t *ctx, cfd_worker_t *w, cfd_dir_job_t *job) {
         free(job);
         return false;
     }
-    atomic_thread_fence(memory_order_seq_cst);
-    if (CFD_UNLIKELY(atomic_load_explicit(&ctx->sleeping_count, memory_order_relaxed) > 0)) {
-        pthread_mutex_lock(&ctx->sleep_mu);
-        pthread_cond_signal(&ctx->sleep_cv);
-        pthread_mutex_unlock(&ctx->sleep_mu);
-    }
+    wake_workers(ctx, 1);
     return true;
 }
 
@@ -1930,10 +2477,9 @@ static void finish_job_count(cfd_walk_ctx_t *ctx) {
     }
     if (atomic_fetch_sub_explicit(&ctx->active_jobs, 1, memory_order_acq_rel) == 1) {
         atomic_store_explicit(&ctx->done_flag, 1, memory_order_release);
-        if (CFD_LIKELY(atomic_load_explicit(&ctx->spawned_threads, memory_order_acquire) > 1)) {
-            pthread_mutex_lock(&ctx->sleep_mu);
-            pthread_cond_broadcast(&ctx->sleep_cv);
-            pthread_mutex_unlock(&ctx->sleep_mu);
+        atomic_fetch_add_explicit(&ctx->park_seq, 1, memory_order_seq_cst);
+        if (atomic_load_explicit(&ctx->sleeping_count, memory_order_relaxed) > 0) {
+            futex_wake_all(&ctx->park_seq);
         }
     }
 }
@@ -2224,18 +2770,7 @@ static void process_job(cfd_walk_ctx_t *ctx, cfd_worker_t *w, cfd_dir_job_t *job
                                                           memory_order_acquire))) {
                         maybe_spawn_workers(ctx, pushed);
                     }
-                    atomic_thread_fence(memory_order_seq_cst);
-                    uint32_t sleeping =
-                        atomic_load_explicit(&ctx->sleeping_count, memory_order_relaxed);
-                    if (CFD_UNLIKELY(sleeping > 0)) {
-                        pthread_mutex_lock(&ctx->sleep_mu);
-                        if (pushed > 1 && sleeping > 1) {
-                            pthread_cond_broadcast(&ctx->sleep_cv);
-                        } else {
-                            pthread_cond_signal(&ctx->sleep_cv);
-                        }
-                        pthread_mutex_unlock(&ctx->sleep_mu);
-                    }
+                    wake_workers(ctx, pushed);
                 }
             }
         }
@@ -2334,7 +2869,11 @@ static void *worker_main(void *arg) {
                 break;
             }
             if (!saw_abort) {
-                sched_yield();
+                if (spin < 12) {
+                    cpu_relax();
+                } else {
+                    sched_yield();
+                }
             }
         }
         if (job != nullptr) {
@@ -2347,14 +2886,13 @@ static void *worker_main(void *arg) {
             break;
         }
 
-        // 3. Sleep without lost wakeups (Dekker-style seq_cst + re-check under mutex)
-        pthread_mutex_lock(&ctx->sleep_mu);
+        // 3. Lock-free futex / Darwin __ulock_wait parking (Dekker barrier: zero lost wakeups)
+        uint32_t seq = atomic_load_explicit(&ctx->park_seq, memory_order_acquire);
         atomic_fetch_add_explicit(&ctx->sleeping_count, 1, memory_order_seq_cst);
 
         if (atomic_load_explicit(&ctx->done_flag, memory_order_acquire) != 0 ||
             atomic_load_explicit(ctx->stop_flag, memory_order_relaxed) != 0) {
             atomic_fetch_sub_explicit(&ctx->sleeping_count, 1, memory_order_relaxed);
-            pthread_mutex_unlock(&ctx->sleep_mu);
             break;
         }
 
@@ -2369,22 +2907,24 @@ static void *worker_main(void *arg) {
         }
         if (stolen != nullptr) {
             atomic_fetch_sub_explicit(&ctx->sleeping_count, 1, memory_order_relaxed);
-            pthread_mutex_unlock(&ctx->sleep_mu);
             process_job(ctx, w, stolen);
             continue;
         }
 
-        pthread_cond_wait(&ctx->sleep_cv, &ctx->sleep_mu);
+        if (atomic_load_explicit(&ctx->done_flag, memory_order_acquire) == 0 &&
+            atomic_load_explicit(ctx->stop_flag, memory_order_relaxed) == 0) {
+            futex_wait(&ctx->park_seq, seq);
+        }
         atomic_fetch_sub_explicit(&ctx->sleeping_count, 1, memory_order_relaxed);
-        pthread_mutex_unlock(&ctx->sleep_mu);
     }
 
     // Wake any peers that might still be sleeping if we exited via stop_flag
-    if (atomic_load_explicit(ctx->stop_flag, memory_order_relaxed) != 0 &&
-        atomic_load_explicit(&ctx->spawned_threads, memory_order_acquire) > 1) {
-        pthread_mutex_lock(&ctx->sleep_mu);
-        pthread_cond_broadcast(&ctx->sleep_cv);
-        pthread_mutex_unlock(&ctx->sleep_mu);
+    if (atomic_load_explicit(ctx->stop_flag, memory_order_relaxed) != 0) {
+        atomic_store_explicit(&ctx->done_flag, 1, memory_order_release);
+        atomic_fetch_add_explicit(&ctx->park_seq, 1, memory_order_seq_cst);
+        if (atomic_load_explicit(&ctx->sleeping_count, memory_order_relaxed) > 0) {
+            futex_wake_all(&ctx->park_seq);
+        }
     }
 
     cfd_output_flush(ctx->out, &w->outbuf);
@@ -2460,6 +3000,12 @@ static void worker_destroy(cfd_worker_t *w, bool parallel) {
     cfd_outbuf_destroy(&w->outbuf);
     cfd_match_scratch_destroy(&w->match_scratch);
     cfd_arena_destroy(&w->arena);
+#if CFD_HAVE_LINUX_IO_URING
+    if (w->uring_ready) {
+        cfd_uring_destroy(&w->uring);
+        w->uring_ready = false;
+    }
+#endif
 }
 
 static bool resolve_abs_path(const char *path, char out[PATH_MAX]) {
@@ -2479,8 +3025,26 @@ static bool resolve_abs_path(const char *path, char out[PATH_MAX]) {
         snprintf(out, PATH_MAX, "%s", cwd);
     } else {
         size_t clen = strlen(cwd);
-        const char *sep = (clen > 0 && cwd[clen - 1] == '/') ? "" : "/";
-        snprintf(out, PATH_MAX, "%s%s%s", cwd, sep, path);
+        size_t plen = strlen(path);
+        bool need_sep = (clen > 0 && cwd[clen - 1] != '/');
+        size_t pos = 0;
+        if (clen >= PATH_MAX) {
+            clen = PATH_MAX - 1;
+        }
+        memcpy(out, cwd, clen);
+        pos = clen;
+        if (need_sep && pos + 1 < PATH_MAX) {
+            out[pos++] = '/';
+        }
+        if (pos + 1 < PATH_MAX) {
+            size_t avail = PATH_MAX - 1 - pos;
+            if (plen > avail) {
+                plen = avail;
+            }
+            memcpy(out + pos, path, plen);
+            pos += plen;
+        }
+        out[pos] = '\0';
     }
     return true;
 }
@@ -2622,6 +3186,24 @@ int cfd_walk_run(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_outp
     }
 #elif defined(__linux__)
     atomic_init(&ctx.use_noatime, 1);
+    uint32_t smask = STATX_TYPE;
+    if (cfg->num_size_filters > 0 ||
+        (ctx.want_empty && (ctx.base_type_mask == 0 || (ctx.base_type_mask & CFD_TYPE_FILE) != 0))) {
+        smask |= STATX_SIZE;
+    }
+    if (cfg->has_changed_within || cfg->has_changed_before) {
+        smask |= STATX_MTIME;
+    }
+    if (cfg->has_owner) {
+        smask |= STATX_UID | STATX_GID;
+    }
+    if (ctx.want_exec) {
+        smask |= STATX_MODE;
+    }
+    if (cfg->follow_symlinks || cfg->one_file_system) {
+        smask |= STATX_INO;
+    }
+    ctx.statx_mask = smask;
 #endif
 
     choose_thread_counts(cfg, &ctx.base_threads, &ctx.max_threads);
@@ -2649,9 +3231,9 @@ int cfd_walk_run(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_outp
     atomic_init(&ctx.pinned_fds, 0);
     atomic_init(&ctx.done_flag, 0);
     atomic_init(&ctx.sleeping_count, 0);
+    atomic_init(&ctx.park_seq, 0);
     atomic_init(&ctx.had_error, 0);
-    pthread_mutex_init(&ctx.sleep_mu, nullptr);
-    pthread_cond_init(&ctx.sleep_cv, nullptr);
+    pthread_mutex_init(&ctx.spawn_mu, nullptr);
 
     void *wmem = nullptr;
     if (posix_memalign(&wmem, CFD_CACHE_LINE, (size_t)ctx.max_threads * sizeof(cfd_worker_t)) !=
@@ -2659,8 +3241,7 @@ int cfd_walk_run(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_outp
         wmem == nullptr) {
         free(ctx.ignore_contain_lens);
         cfd_ignore_ctx_destroy(ctx.ignore_ctx);
-        pthread_mutex_destroy(&ctx.sleep_mu);
-        pthread_cond_destroy(&ctx.sleep_cv);
+        pthread_mutex_destroy(&ctx.spawn_mu);
         return 1;
     }
     ctx.workers = (cfd_worker_t *)wmem;
@@ -2671,8 +3252,7 @@ int cfd_walk_run(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_outp
             free(ctx.workers);
             free(ctx.ignore_contain_lens);
             cfd_ignore_ctx_destroy(ctx.ignore_ctx);
-            pthread_mutex_destroy(&ctx.sleep_mu);
-            pthread_cond_destroy(&ctx.sleep_cv);
+            pthread_mutex_destroy(&ctx.spawn_mu);
             return 1;
         }
     }
@@ -2683,8 +3263,7 @@ int cfd_walk_run(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_outp
         free(ctx.workers);
         free(ctx.ignore_contain_lens);
         cfd_ignore_ctx_destroy(ctx.ignore_ctx);
-        pthread_mutex_destroy(&ctx.sleep_mu);
-        pthread_cond_destroy(&ctx.sleep_cv);
+        pthread_mutex_destroy(&ctx.spawn_mu);
         return 1;
     }
 
@@ -2863,8 +3442,7 @@ int cfd_walk_run(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_outp
     free(ctx.workers);
     free(ctx.ignore_contain_lens);
     cfd_ignore_ctx_destroy(ctx.ignore_ctx);
-    pthread_mutex_destroy(&ctx.sleep_mu);
-    pthread_cond_destroy(&ctx.sleep_cv);
+    pthread_mutex_destroy(&ctx.spawn_mu);
 
     return err;
 #endif
