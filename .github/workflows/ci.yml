@@ -44,7 +44,7 @@ jobs:
 
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install dependencies
         run: ${{ matrix.install_cmd }}
@@ -64,7 +64,7 @@ jobs:
     runs-on: ubuntu-latest
     container: alpine:latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install dependencies
         run: apk add --no-cache gcc musl-dev linux-headers cmake ninja pcre2-dev pcre2-static python3 git

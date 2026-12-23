@@ -1,0 +1,171 @@
+.TH CFD 1 "2026" "cfd 0.1.0" "User Commands"
+.SH NAME
+cfd \- high-speed parallel C23 file finder
+.SH SYNOPSIS
+.B cfd
+[\fIOPTIONS\fR] [\fIPATTERN\fR] [\fIPATH\fR...]
+.SH DESCRIPTION
+.B cfd
+is a fast, parallel, \fBfd\fR\- and \fBbfd\fR\-compatible file search utility written in C23.
+By default it performs a smart-case regular-expression search against filenames while
+respecting \fB.fdignore\fR, \fB.ignore\fR, and \fB.gitignore\fR rules and skipping hidden entries.
+.SH OPTIONS
+.TP
+.BR \-H ", " \-\-hidden
+Include hidden files and directories (entries starting with \fB.\fR).
+.TP
+.BR \-I ", " \-\-no\-ignore
+Do not respect \fB.fdignore\fR, \fB.ignore\fR, or \fB.gitignore\fR files.
+.TP
+.B \-\-no\-ignore\-vcs
+Do not respect \fB.gitignore\fR files.
+.TP
+.B \-\-no\-ignore\-parent
+Do not respect ignore files in parent directories.
+.TP
+.B \-\-no\-require\-git
+Respect \fB.gitignore\fR files even outside a git repository.
+.TP
+.BI \-\-ignore\-file " path"
+Add a custom ignore file (lowest precedence).
+.TP
+.BI \-\-ignore\-contain " name"
+Ignore directories that contain an entry named \fIname\fR.
+.TP
+.BR \-u ", " \-\-unrestricted
+Unrestricted search (equivalent to \fB\-HI\fR).
+.TP
+.BR \-s ", " \-\-case\-sensitive
+Perform a case-sensitive search.
+.TP
+.BR \-i ", " \-\-ignore\-case
+Perform a case-insensitive search.
+.TP
+.BR \-g ", " \-\-glob
+Perform a glob-based search instead of a regular-expression search.
+.TP
+.BR \-F ", " \-\-fixed\-strings
+Treat the pattern as a literal substring.
+.TP
+.B \-\-exact
+Require an exact full-name match.
+.TP
+.B \-\-regex
+Perform a regular-expression search (default).
+.TP
+.BI \-\-and " pattern"
+Add an additional required pattern (may be repeated).
+.TP
+.BR \-p ", " \-\-full\-path
+Match against the full path instead of the filename.
+.TP
+.BR \-a ", " \-\-absolute\-path
+Display absolute paths instead of relative paths.
+.TP
+.BR \-l ", " \-\-list\-details
+Use a detailed \fBls \-l\fR\-style output format.
+.TP
+.BR \-L ", " \-\-follow
+Traverse symbolic links (with cycle detection).
+.TP
+.BR \-d ", " \-\-max\-depth " " \fIdepth\fR
+Set maximum search depth.
+.TP
+.BI \-\-min\-depth " depth"
+Only show entries at least \fIdepth\fR levels deep.
+.TP
+.BI \-\-exact\-depth " depth"
+Only show entries at exact \fIdepth\fR.
+.TP
+.B \-\-prune
+Do not descend into directories that match the search criteria.
+.TP
+.B \-\-one\-file\-system
+Do not cross filesystem mount boundaries.
+.TP
+.B \-\-tracked
+Search only git-tracked files by reading \fB.git/index\fR directly.
+.TP
+.BR \-t ", " \-\-type " " \fIfiletype\fR
+Filter by entry type: \fBf\fR (file), \fBd\fR (directory), \fBl\fR (symlink),
+\fBx\fR (executable), \fBe\fR (empty), \fBs\fR (socket), \fBp\fR (pipe),
+\fBb\fR (block device), \fBc\fR (char device).
+.TP
+.BR \-e ", " \-\-extension " " \fIext\fR
+Filter by file extension (may be repeated).
+.TP
+.BR \-E ", " \-\-exclude " " \fIpattern\fR
+Exclude entries matching the given glob pattern (may be repeated).
+.TP
+.BR \-S ", " \-\-size " " \fIsize\fR
+Filter files by size, e.g. \fB+10k\fR, \fB\-1M\fR, \fB+100ki\fR.
+.TP
+.BI \-\-changed\-within " date|duration"
+Filter by modification time newer than \fIdate\fR or \fIduration\fR (e.g. \fB10min\fR, \fB2d\fR, \fB2026\-01\-01\fR).
+.TP
+.BI \-\-changed\-before " date|duration"
+Filter by modification time older than \fIdate\fR or \fIduration\fR.
+.TP
+.BR \-o ", " \-\-owner " " \fI[!]user[:group]\fR
+Filter by owning user and/or group.
+.TP
+.BR \-C ", " \-\-base\-directory " " \fIdir\fR
+Change working directory before searching.
+.TP
+.BI \-\-search\-path " path"
+Specify a search root path (may be repeated).
+.TP
+.BR \-x ", " \-\-exec " " \fIcmd...\fR " ;"
+Execute a command for each search result using placeholders \fB{}\fR, \fB{/}\fR, \fB{//}\fR, \fB{.}\fR, \fB{/.}\fR.
+.TP
+.BR \-X ", " \-\-exec\-batch " " \fIcmd...\fR " ;"
+Execute a command once with all search results as arguments.
+.TP
+.BI \-\-batch\-size " size"
+Maximum number of arguments per \fB\-\-exec\-batch\fR invocation.
+.TP
+.BR \-j ", " \-\-threads " " \fInum\fR
+Set the number of worker threads.
+.TP
+.B \-1
+Stop after the first matching result.
+.TP
+.BI \-\-max\-results " count"
+Stop after \fIcount\fR matching results.
+.TP
+.BR \-0 ", " \-\-print0
+Separate output paths with a NUL byte instead of a newline.
+.TP
+.BR \-c ", " \-\-color " " \fIwhen\fR
+When to colorize output: \fBauto\fR, \fBalways\fR, or \fBnever\fR.
+.TP
+.BI \-\-hyperlink [=\fIwhen\fR]
+Emit OSC 8 terminal hyperlinks (\fBauto\fR, \fBalways\fR, \fBnever\fR).
+.TP
+.BI \-\-strip\-cwd\-prefix [=\fIwhen\fR]
+Control stripping of leading \fB./\fR (\fBauto\fR, \fBalways\fR, \fBnever\fR).
+.TP
+.BI \-\-path\-separator " sep"
+Replace path separators in output with \fIsep\fR.
+.TP
+.BI \-\-format " fmt"
+Format output using placeholders (\fB{}\fR, \fB{/}\fR, \fB{//}\fR, \fB{.}\fR, \fB{/.}\fR).
+.TP
+.BR \-q ", " \-\-quiet
+Print nothing; exit 0 if at least one match is found, 1 otherwise.
+.TP
+.B \-\-show\-errors
+Display filesystem traversal errors on stderr.
+.TP
+.BR \-h ", " \-\-help
+Print help information.
+.TP
+.BR \-V ", " \-\-version
+Print version information.
+.SH EXIT STATUS
+.B 0
+on success (or match found with \fB\-q\fR),
+.B 1
+on error (or no match found with \fB\-q\fR).
+.SH LICENSE
+MIT License.

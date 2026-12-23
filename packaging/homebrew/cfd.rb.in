@@ -1,0 +1,37 @@
+class Cfd < Formula
+  desc "High-speed parallel C23 file finder compatible with fd and bfd"
+  homepage "https://github.com/jonaienq/cfd"
+  version "__VERSION__"
+  license "MIT"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/jonaienq/cfd/releases/download/v#{version}/cfd-v#{version}-aarch64-apple-darwin.tar.gz"
+      sha256 "__SHA256_DARWIN_ARM64__"
+    end
+  end
+
+  on_linux do
+    on_intel do
+      url "https://github.com/jonaienq/cfd/releases/download/v#{version}/cfd-v#{version}-x86_64-unknown-linux-musl.tar.gz"
+      sha256 "__SHA256_LINUX_AMD64__"
+    end
+    on_arm do
+      url "https://github.com/jonaienq/cfd/releases/download/v#{version}/cfd-v#{version}-aarch64-unknown-linux-musl.tar.gz"
+      sha256 "__SHA256_LINUX_ARM64__"
+    end
+  end
+
+  def install
+    bin.install "cfd"
+    man1.install "doc/cfd.1"
+    bash_completion.install "completions/cfd.bash" => "cfd"
+    zsh_completion.install "completions/_cfd"
+    fish_completion.install "completions/cfd.fish"
+  end
+
+  test do
+    (testpath/"foo.txt").write("hello")
+    assert_match "foo.txt", shell_output("#{bin}/cfd foo #{testpath}")
+  end
+end

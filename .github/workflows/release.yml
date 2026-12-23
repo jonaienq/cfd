@@ -1,0 +1,129 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install dependencies
+        run: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ninja pcre2
+
+      - name: Configure & build portable release
+        run: |
+          cmake --preset portable-release -DCMAKE_C_COMPILER=clang
+          cmake --build --preset portable-release
+          ctest --test-dir build/portable-release --output-on-failure
+          strip build/portable-release/cfd
+
+      - name: Package tarball
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          PKG="cfd-${TAG}-aarch64-apple-darwin"
+          mkdir -p "${PKG}/completions" "${PKG}/doc"
+          cp build/portable-release/cfd "${PKG}/cfd"
+          cp completions/cfd.bash completions/_cfd completions/cfd.fish "${PKG}/completions/"
+          cp doc/cfd.1 "${PKG}/doc/"
+          cp LICENSE README.md "${PKG}/"
+          tar -czf "${PKG}.tar.gz" "${PKG}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cfd-aarch64-apple-darwin
+          path: "cfd-*-aarch64-apple-darwin.tar.gz"
+
+  build-linux-musl:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+
+    runs-on: ${{ matrix.runner }}
+    container: alpine:latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install dependencies
+        run: apk add --no-cache gcc musl-dev linux-headers cmake ninja pcre2-dev pcre2-static python3 git binutils tar
+
+      - name: Configure & build static portable musl
+        run: |
+          cmake -B build/static -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc \
+            -DCFD_NATIVE_ARCH=OFF -DCFD_STATIC=ON -DCFD_ENABLE_LTO=ON
+          cmake --build build/static
+          ctest --test-dir build/static --output-on-failure
+          strip build/static/cfd
+
+      - name: Package tarball
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          PKG="cfd-${TAG}-${TARGET}"
+          mkdir -p "${PKG}/completions" "${PKG}/doc"
+          cp build/static/cfd "${PKG}/cfd"
+          cp completions/cfd.bash completions/_cfd completions/cfd.fish "${PKG}/completions/"
+          cp doc/cfd.1 "${PKG}/doc/"
+          cp LICENSE README.md "${PKG}/"
+          tar -czf "${PKG}.tar.gz" "${PKG}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cfd-${{ matrix.target }}
+          path: "cfd-*-${{ matrix.target }}.tar.gz"
+
+  publish:
+    needs: [build-macos-arm64, build-linux-musl]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and Homebrew formula
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          cd dist
+          sha256sum cfd-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+          SHA_DARWIN_ARM64=$(awk "/aarch64-apple-darwin/ {print \$1}" SHA256SUMS)
+          SHA_LINUX_AMD64=$(awk "/x86_64-unknown-linux-musl/ {print \$1}" SHA256SUMS)
+          SHA_LINUX_ARM64=$(awk "/aarch64-unknown-linux-musl/ {print \$1}" SHA256SUMS)
+
+          sed -e "s/__VERSION__/${VERSION}/g" \
+              -e "s/__SHA256_DARWIN_ARM64__/${SHA_DARWIN_ARM64}/g" \
+              -e "s/__SHA256_LINUX_AMD64__/${SHA_LINUX_AMD64}/g" \
+              -e "s/__SHA256_LINUX_ARM64__/${SHA_LINUX_ARM64}/g" \
+              ../packaging/homebrew/cfd.rb.in > cfd.rb
+          cat cfd.rb
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "${TAG}" \
+            dist/cfd-*.tar.gz \
+            dist/SHA256SUMS \
+            dist/cfd.rb \
+            --title "cfd ${TAG}" \
+            --generate-notes

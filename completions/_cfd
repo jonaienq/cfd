@@ -1,0 +1,73 @@
+#compdef cfd
+
+_cfd() {
+    local -a filetypes when_vals
+    filetypes=(
+        'f:regular file'
+        'd:directory'
+        'l:symbolic link'
+        'x:executable file'
+        'e:empty file or directory'
+        's:socket'
+        'p:named pipe (FIFO)'
+        'b:block device'
+        'c:character device'
+    )
+    when_vals=('auto' 'always' 'never')
+
+    _arguments -s -S \
+        '(-H --hidden)'{-H,--hidden}'[Search hidden files and directories]' \
+        '(-I --no-ignore)'{-I,--no-ignore}'[Do not respect .(git|fd)ignore files]' \
+        '--no-ignore-vcs[Do not respect .gitignore files]' \
+        '--no-ignore-parent[Do not respect ignore files in parent directories]' \
+        '--no-require-git[Do not require a git repo to respect .gitignore]' \
+        '*--ignore-file[Add custom ignore file]:file:_files' \
+        '*--ignore-contain[Ignore directories containing named entry]:filename:' \
+        '(-u --unrestricted)'{-u,--unrestricted}'[Unrestricted search (alias for -HI)]' \
+        '(-s --case-sensitive)'{-s,--case-sensitive}'[Case-sensitive search]' \
+        '(-i --ignore-case)'{-i,--ignore-case}'[Case-insensitive search]' \
+        '(-g --glob)'{-g,--glob}'[Glob-based search]' \
+        '(-F --fixed-strings)'{-F,--fixed-strings}'[Treat pattern as a literal string]' \
+        '--exact[Exact full name match]' \
+        '--regex[Regular-expression search (default)]' \
+        '*--and[Add additional required pattern]:pattern:' \
+        '(-p --full-path)'{-p,--full-path}'[Search full path instead of filename]' \
+        '(-a --absolute-path)'{-a,--absolute-path}'[Show absolute instead of relative paths]' \
+        '(-l --list-details)'{-l,--list-details}'[Use a detailed listing format]' \
+        '(-L --follow)'{-L,--follow}'[Follow symbolic links]' \
+        '(-d --max-depth)'{-d,--max-depth}'[Set maximum search depth]:depth:' \
+        '--min-depth[Only show entries at least N deep]:depth:' \
+        '--exact-depth[Only show entries at exact depth]:depth:' \
+        '--prune[Do not traverse into matching directories]' \
+        '--one-file-system[Do not cross filesystem boundaries]' \
+        '--tracked[Search only git-tracked files via .git/index]' \
+        '*'{-t,--type}'[Filter by file type]:type:(($filetypes))' \
+        '*'{-e,--extension}'[Filter by file extension]:ext:' \
+        '*'{-E,--exclude}'[Exclude entries matching glob pattern]:pattern:' \
+        '*'{-S,--size}'[Limit results based on file size]:size:' \
+        '--changed-within[Filter by modification time (newer than)]:date:' \
+        '--changed-before[Filter by modification time (older than)]:date:' \
+        '(-o --owner)'{-o,--owner}'[Filter by owning user and/or group]:owner:' \
+        '(-C --base-directory)'{-C,--base-directory}'[Change working directory before searching]:dir:_files -/' \
+        '*--search-path[Specify search root path]:path:_files -/' \
+        '*'{-x,--exec}'[Execute a command for each search result]:command:_command_names' \
+        '*'{-X,--exec-batch}'[Execute a command with all search results at once]:command:_command_names' \
+        '--batch-size[Max arguments per --exec-batch invocation]:size:' \
+        '(-j --threads)'{-j,--threads}'[Set number of threads]:threads:' \
+        '-1[Limit search to a single result]' \
+        '--max-results[Limit number of search results]:count:' \
+        '(-0 --print0)'{-0,--print0}'[Separate results by NUL character]' \
+        '(-c --color)'{-c,--color}'[Colorize output]:when:($when_vals)' \
+        '--hyperlink=-[Add terminal hyperlinks]::when:($when_vals)' \
+        '--strip-cwd-prefix=-[Strip ./ prefix]::when:($when_vals)' \
+        '--path-separator[Set path separator for output]:sep:' \
+        '--format[Format output using template]:fmt:' \
+        '(-q --quiet)'{-q,--quiet}'[Print nothing; exit 0 if match found, else 1]' \
+        '--show-errors[Show filesystem errors]' \
+        '(-h --help)'{-h,--help}'[Print help]' \
+        '(-V --version)'{-V,--version}'[Print version]' \
+        '1:pattern:' \
+        '*:path:_files -/'
+}
+
+_cfd "$@"
