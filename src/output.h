@@ -14,12 +14,16 @@
 #include <pthread.h>
 #endif
 
-constexpr size_t CFD_OUTBUF_CAP = 64 * 1024; // 64 KiB thread-local output buffer
+constexpr size_t CFD_OUTBUF_INLINE_CAP = 4 * 1024; // 4 KiB inline output buffer (zero startup malloc)
+constexpr size_t CFD_OUTBUF_SIZE = 64 * 1024;      // 64 KiB promoted thread-local output buffer
 
-// Cache-line-aligned per-worker output buffer (zero-copy emission)
+// Cache-line-aligned per-worker output buffer (zero-copy emission, lazy 4 KiB -> 64 KiB promotion)
 typedef struct {
-    alignas(CFD_CACHE_LINE) size_t len;
-    char *buf;
+    alignas(CFD_CACHE_LINE) char *buf;
+    size_t len;
+    size_t cap;
+    bool heap_allocated;
+    alignas(16) char inline_buf[CFD_OUTBUF_INLINE_CAP];
 } cfd_outbuf_t;
 
 // Shared output coordinator across all worker threads
@@ -74,6 +78,9 @@ void cfd_outbuf_destroy(cfd_outbuf_t *ob);
 // Flush worker-local buffer to stdout via raw write(2)
 void cfd_output_flush(cfd_output_t *out, cfd_outbuf_t *ob);
 
+// Flush worker-local buffer and lazily promote inline_buf -> 64 KiB page-aligned heap buffer
+void cfd_output_flush_grow(cfd_output_t *out, cfd_outbuf_t *ob);
+
 // Flush any pending -X/--exec-batch command at the end of traversal
 void cfd_output_finish(cfd_output_t *out);
 
@@ -94,9 +101,9 @@ CFD_INLINE void cfd_output_emit(cfd_output_t *out, cfd_outbuf_t *ob, int dirfd, 
         bool need_sep = (prefix_len > 0 && prefix[prefix_len - 1] != '/');
         size_t add_slash = (size_t)(is_dir && out->dir_trailing_slash);
         size_t need = (size_t)prefix_len + (size_t)need_sep + (size_t)name_len + add_slash + 1u;
-        if (CFD_UNLIKELY(ob->len + need > CFD_OUTBUF_CAP)) {
-            cfd_output_flush(out, ob);
-            if (CFD_UNLIKELY(need > CFD_OUTBUF_CAP)) {
+        if (CFD_UNLIKELY(ob->len + need > ob->cap)) {
+            cfd_output_flush_grow(out, ob);
+            if (CFD_UNLIKELY(need > ob->cap)) {
                 cfd_output_emit_slow(out, ob, dirfd, prefix, prefix_len, name, name_len, is_dir,
                                      scratch);
                 return;

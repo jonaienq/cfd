@@ -7,12 +7,15 @@ Built for minimal binary footprint (~150 KiB stripped), low peak RSS, and maximu
 ## Highlights
 
 - **OS-native bulk directory traversal (zero `opendir` heap churn):**
-  - **macOS:** raw `__getdirentries64` into 64 KiB page-aligned per-worker buffers for fast name/type walks, and adaptive `getattrlistbulk` (fetching `ATTR_FILE_DATALENGTH`, `ATTR_DIR_ENTRYCOUNT`, `ATTR_CMN_MODTIME`, `ATTR_CMN_ACCESSMASK`, `ATTR_CMN_OWNERID`/`GRPID` in the directory read syscall itself — zero `stat()` calls for `-t e`, `-S`, `--changed-*`, `-o`).
+  - **macOS:** raw `__getdirentries64` into 32 KiB page-aligned per-worker buffers for fast name/type walks, and adaptive `getattrlistbulk` with APFS `ATTR_DIR_ENTRYCOUNT` empty-directory descent skip + 2nd-EOF syscall elimination (hardened against APFS firmlinks and mountpoints via `SF_FIRMLINK` + `ATTR_DIR_MOUNTSTATUS`) — zero `stat()` calls for `-t e`, `-S`, `--changed-*`, `-o`.
   - **Linux:** raw `SYS_getdents64` + `O_NOATIME` fallback.
-- **Lock-free work-stealing & pinned `dirfd`s:**
+- **Lock-free work-stealing, pinned `dirfd`s & adaptive concurrency:**
   - Cache-line-padded (`alignas(128)` on Apple Silicon) Chase-Lev work-stealing deques with ARM64 weak-memory orderings.
   - Inline DFS continuation + refcounted pinned parent `dirfd`s (`openat`) to avoid deep VFS path re-walks.
-  - Apple Silicon performance-core-aware default concurrency (`hw.perflevel0.physicalcpu`) to minimize XNU APFS vnode lock contention.
+  - Lazy worker thread spawning (0 extra threads for small directories) + Apple Silicon adaptive scaling (`hw.perflevel0.physicalcpu` Super cores by default, boosting up to 12 threads for >150 ms mega/cold walks).
+- **Zero-dependency runtime & bounded $O(\text{depth})$ memory:**
+  - Links only the system C library (`libSystem.B.dylib` on macOS); `libpcre2-8` is loaded lazily via `dlopen` only when a general regex is compiled, with graceful POSIX regex fallback.
+  - Lazy 4 KiB → 64 KiB output buffers, lazy prescan buffers, and immediate job/pin reclamation keep peak RSS at ~1.7–2.6 MiB on single repos and ~3.7–4.5 MiB on 250k+ entry trees.
 - **Zero-speculative-`ENOENT` 7-tier ignore engine:**
   - Full `.fdignore` > `.ignore` > `.gitignore` > `.git/info/exclude` > global gitignore / `$XDG_CONFIG_HOME/fd/ignore` > `--ignore-file` precedence, plus CLI `-E` excludes and `--ignore-contain`.
   - Discovers ignore files directly in the fetched directory buffer before touching the filesystem, with $O(1)$ per-ruleset exact-name and extension hash tables and immutable refcounted parent frames.
@@ -23,16 +26,20 @@ Built for minimal binary footprint (~150 KiB stripped), low peak RSS, and maximu
 - **Full `fd`/`bfd` flag compatibility:**
   - `-e`, `-t` (all 9 types), `-d`/`--min-depth`/`--exact-depth`, `-H`, `-I`, `-u`, `-L` (cycle detection), `-E`, `-S`, `--changed-within`/`--changed-before`, `-o`, `-x`/`-X` (including stacked commands and `--batch-size`), `-C`, `--search-path`, `--and`, `-F`/`-g`/`--exact`/`--regex`, `-p`, `-i`/`-s`, `-0`, `-a`, `--strip-cwd-prefix`, `--path-separator`, `--format`, `--hyperlink`, `-c`, `-l`, `-q`, `-1`, `--max-results`, `--prune`, `--one-file-system`, `--tracked`.
 
-## Benchmarks (Apple M5 Pro, macOS arm64, warm cache)
+## Benchmarks (Apple M5 Pro, macOS arm64, Clang 23 IR PGO + Full LTO)
 
-90,431 entries (2,585 non-ignored), `hyperfine --warmup 5`, Clang 23 IR PGO + Full LTO:
+Paired `hyperfine` runs (wall time + peak RSS):
 
 | Workload | `cfd` (PGO) | `bfd 0.1.5` | `fd 10.5.0` |
 |---|---:|---:|---:|
-| Default `'' .` (`.gitignore`) | **4.6 ms** (2.6 MiB) | 5.1 ms (4.7 MiB) | 10.7 ms (12.3 MiB) |
-| `-u '' .` (90,431 entries) | **67.7 ms** (3.6 MiB) | 89.1 ms (5.3 MiB) | 84.7 ms (20.9 MiB) |
-| `-u -t f -t e '' .` (empty files, 0 `stat`) | **64.8 ms** (3.4 MiB) | 129.7 ms (4.3 MiB) | 115.6 ms (18.3 MiB) |
-| Stripped binary size | **152 KiB** | 1.5 MiB | 2.8 MiB |
+| Small dir (`'' src`, ~25 files) | **5.8 ms** (1.7 MiB) | 6.6 ms (2.9 MiB) | 9.8 ms (9.2 MiB) |
+| Default `'' .` (`.gitignore`, 2.6k) | **9.9 ms** (2.6 MiB) | 11.7 ms (4.7 MiB) | 21.1 ms (12.4 MiB) |
+| `-u '' .` (90,431 entries) | **86.9 ms** (2.5 MiB) | 100.8 ms (5.4 MiB) | 100.3 ms (22.6 MiB) |
+| `-u -S +10k '' .` (90,431 entries) | **89.4 ms** (2.5 MiB) | 131.5 ms (5.4 MiB) | 171.1 ms (22.3 MiB) |
+| `-u -t f -t e '' .` (90,431 entries) | **112.0 ms** (2.2 MiB) | 129.8 ms (4.4 MiB) | 130.6 ms (20.9 MiB) |
+| 3-repo mega tree `-u ''` (248,874 entries) | **451.3 ms** (4.5 MiB) | 491.2 ms (7.9 MiB) | 458.2 ms (48.2 MiB) |
+| 3-repo mega tree `-u -t f -t e` (248,874 entries) | **510.3 ms** (3.7 MiB) | 759.1 ms (7.1 MiB) | 635.8 ms (46.1 MiB) |
+| Stripped binary size (0 non-system dylibs) | **184 KiB** | 1.5 MiB | 2.8 MiB |
 
 ## Building
 

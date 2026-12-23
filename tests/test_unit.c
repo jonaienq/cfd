@@ -451,6 +451,11 @@ static void test_glob(void) {
 static void test_matcher(void) {
     cfd_match_scratch_t scratch;
     cfd_match_scratch_init(&scratch);
+#if defined(CFD_HAVE_PCRE2)
+    TEST_CHECK(scratch.match_data == nullptr);
+    TEST_CHECK(scratch.mctx == nullptr);
+    TEST_CHECK(scratch.jit_stack == nullptr);
+#endif
     char err[256];
     size_t s0 = 0;
     size_t s1 = 0;
@@ -461,6 +466,7 @@ static void test_matcher(void) {
         TEST_CHECK(cfd_matcher_init(&m, nullptr, 0, CFD_PAT_MODE_REGEX, CFD_CASE_SMART, false,
                                     nullptr, 0, err, sizeof(err)));
         TEST_CHECK(m.match_all);
+        TEST_CHECK(!m.uses_regex);
         TEST_CHECK(cfd_matcher_match(&m, "anything.rs", 11, &scratch));
         TEST_CHECK(!cfd_matcher_find_span(&m, "anything.rs", 11, &scratch, &s0, &s1));
         cfd_matcher_destroy(&m);
@@ -469,6 +475,7 @@ static void test_matcher(void) {
         TEST_CHECK(cfd_matcher_init(&m, pats, 1, CFD_PAT_MODE_REGEX, CFD_CASE_SMART, false,
                                     nullptr, 0, err, sizeof(err)));
         TEST_CHECK(m.match_all);
+        TEST_CHECK(!m.uses_regex);
         TEST_CHECK(cfd_matcher_match(&m, "file.txt", 8, &scratch));
         cfd_matcher_destroy(&m);
     }
@@ -632,6 +639,13 @@ static void test_matcher(void) {
         cfd_matcher_destroy(&m);
     }
 
+    /* Verify zero PCRE2 scratch allocations happened across all fast-path matchers */
+#if defined(CFD_HAVE_PCRE2)
+    TEST_CHECK(scratch.match_data == nullptr);
+    TEST_CHECK(scratch.mctx == nullptr);
+    TEST_CHECK(scratch.jit_stack == nullptr);
+#endif
+
     /* 3h. Full PCRE2 regex: (foo|bar)_\d+\.c$ + invalid regex error handling */
     {
         cfd_matcher_t m;
@@ -639,7 +653,14 @@ static void test_matcher(void) {
         TEST_CHECK(cfd_matcher_init(&m, pat, 1, CFD_PAT_MODE_REGEX, CFD_CASE_SMART, false,
                                     nullptr, 0, err, sizeof(err)));
         TEST_CHECK(m.patterns[0].kind == CFD_EXEC_REGEX);
+        TEST_CHECK(m.uses_regex);
         TEST_CHECK(cfd_matcher_match(&m, "foo_42.c", 8, &scratch));
+#if defined(CFD_HAVE_PCRE2)
+        if (m.patterns[0].re != nullptr) {
+            TEST_CHECK(scratch.match_data != nullptr);
+            TEST_CHECK(scratch.mctx != nullptr);
+        }
+#endif
         TEST_CHECK(cfd_matcher_match(&m, "xx_BAR_123.C", 12, &scratch));
         TEST_CHECK(cfd_matcher_find_span(&m, "xx_bar_123.c", 12, &scratch, &s0, &s1));
         TEST_CHECK(s0 == 3 && s1 == 12);
@@ -762,6 +783,11 @@ static void test_matcher(void) {
     }
 
     cfd_match_scratch_destroy(&scratch);
+#if defined(CFD_HAVE_PCRE2)
+    TEST_CHECK(scratch.match_data == nullptr);
+    TEST_CHECK(scratch.mctx == nullptr);
+    TEST_CHECK(scratch.jit_stack == nullptr);
+#endif
 }
 
 /* ============================================================================

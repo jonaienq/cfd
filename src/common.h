@@ -22,6 +22,28 @@
 #define CFD_INLINE static inline __attribute__((always_inline))
 #define CFD_COLD __attribute__((cold, noinline))
 
+// Fast process teardown (_exit) is allowed ONLY in non-sanitizer, non-PGO-gen Release builds.
+// Under Debug, ASan, TSan, UBSan, MSan, or PGO instrumentation, full heap cleanup & atexit() run.
+#if defined(__has_feature)
+#define CFD_HAS_ASAN_FEAT __has_feature(address_sanitizer)
+#define CFD_HAS_TSAN_FEAT __has_feature(thread_sanitizer)
+#define CFD_HAS_UBSAN_FEAT __has_feature(undefined_behavior_sanitizer)
+#define CFD_HAS_MSAN_FEAT __has_feature(memory_sanitizer)
+#else
+#define CFD_HAS_ASAN_FEAT 0
+#define CFD_HAS_TSAN_FEAT 0
+#define CFD_HAS_UBSAN_FEAT 0
+#define CFD_HAS_MSAN_FEAT 0
+#endif
+
+#if defined(NDEBUG) && !defined(CFD_PGO_GENERATE) && !defined(__SANITIZE_ADDRESS__) &&             \
+    !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_UNDEFINED__) && !CFD_HAS_ASAN_FEAT &&     \
+    !CFD_HAS_TSAN_FEAT && !CFD_HAS_UBSAN_FEAT && !CFD_HAS_MSAN_FEAT
+#define CFD_FAST_EXIT_ALLOWED 1
+#else
+#define CFD_FAST_EXIT_ALLOWED 0
+#endif
+
 #ifndef CFD_VERSION
 #define CFD_VERSION "0.1.0"
 #endif

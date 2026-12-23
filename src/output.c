@@ -252,20 +252,21 @@ void cfd_output_destroy(cfd_output_t *out) {
 }
 
 bool cfd_outbuf_init(cfd_outbuf_t *ob) {
+    ob->buf = ob->inline_buf;
     ob->len = 0;
-    ob->buf = nullptr;
-    void *ptr = nullptr;
-    if (posix_memalign(&ptr, CFD_PAGE_SIZE, CFD_OUTBUF_CAP) != 0 || ptr == nullptr) {
-        return false;
-    }
-    ob->buf = (char *)ptr;
+    ob->cap = sizeof(ob->inline_buf);
+    ob->heap_allocated = false;
     return true;
 }
 
 void cfd_outbuf_destroy(cfd_outbuf_t *ob) {
-    free(ob->buf);
+    if (ob->heap_allocated) {
+        free(ob->buf);
+    }
     ob->buf = nullptr;
     ob->len = 0;
+    ob->cap = 0;
+    ob->heap_allocated = false;
 }
 
 void cfd_output_flush(cfd_output_t *out, cfd_outbuf_t *ob) {
@@ -282,17 +283,30 @@ void cfd_output_flush(cfd_output_t *out, cfd_outbuf_t *ob) {
     ob->len = 0;
 }
 
+void cfd_output_flush_grow(cfd_output_t *out, cfd_outbuf_t *ob) {
+    cfd_output_flush(out, ob);
+    if (!ob->heap_allocated &&
+        CFD_LIKELY(atomic_load_explicit(&out->epipe_hit, memory_order_relaxed) == 0)) {
+        void *ptr = nullptr;
+        if (posix_memalign(&ptr, CFD_PAGE_SIZE, CFD_OUTBUF_SIZE) == 0 && ptr != nullptr) {
+            ob->buf = (char *)ptr;
+            ob->cap = CFD_OUTBUF_SIZE;
+            ob->heap_allocated = true;
+        }
+    }
+}
+
 static void emit_bytes_buffered(cfd_output_t *out, cfd_outbuf_t *ob, const char *data, size_t len) {
     if (len == 0) {
         return;
     }
-    if (ob->len + len <= CFD_OUTBUF_CAP) {
+    if (ob->len + len <= ob->cap) {
         memcpy(ob->buf + ob->len, data, len);
         ob->len += len;
         return;
     }
-    cfd_output_flush(out, ob);
-    if (len <= CFD_OUTBUF_CAP) {
+    cfd_output_flush_grow(out, ob);
+    if (len <= ob->cap) {
         memcpy(ob->buf, data, len);
         ob->len = len;
     } else {

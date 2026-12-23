@@ -144,8 +144,13 @@ int main(int argc, char **argv) {
         exit_code = 1;
     }
 
+#if CFD_FAST_EXIT_ALLOWED
+    (void)fflush(stderr);
+    _exit(exit_code);
+#else
     cfd_output_destroy(&out);
     cfd_matcher_destroy(&matcher);
     cfd_config_destroy(&cfg);
     return exit_code;
+#endif
 }

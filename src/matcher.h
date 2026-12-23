@@ -7,7 +7,8 @@
 
 #if defined(CFD_HAVE_PCRE2)
 #include <pcre2.h>
-#else
+#endif
+#if !defined(CFD_HAVE_PCRE2) || defined(CFD_PCRE2_DLOPEN)
 #include <regex.h>
 #endif
 
@@ -51,9 +52,10 @@ typedef struct {
 #if defined(CFD_HAVE_PCRE2)
     pcre2_code *re;
     bool jit_ok;
-#else
-    regex_t re;
-    bool re_compiled;
+#endif
+#if !defined(CFD_HAVE_PCRE2) || defined(CFD_PCRE2_DLOPEN)
+    regex_t posix_re;
+    bool posix_compiled;
 #endif
 } cfd_pattern_t;
 
@@ -78,8 +80,9 @@ typedef struct {
 typedef struct {
     cfd_pattern_t *patterns; // primary pattern + --and patterns
     size_t num_patterns;
-    bool match_all; // true iff num_patterns == 0 or single ALL pattern
-    bool full_path; // -p
+    bool match_all;  // true iff num_patterns == 0 or single ALL pattern
+    bool uses_regex; // true iff any pattern has kind == CFD_EXEC_REGEX
+    bool full_path;  // -p
 
     cfd_ext_entry_t *exts;
     size_t num_exts;

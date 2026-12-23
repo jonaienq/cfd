@@ -57,10 +57,15 @@ if(CFD_ENABLE_PCRE2)
         find_library(PCRE2_LIBRARY pcre2-8 HINTS /opt/homebrew/lib /usr/local/lib /usr/lib)
     endif()
     if(PCRE2_INCLUDE_DIR AND PCRE2_LIBRARY)
-        message(STATUS "PCRE2 found: ${PCRE2_LIBRARY}")
-        target_compile_definitions(cfd PRIVATE CFD_HAVE_PCRE2=1 PCRE2_CODE_UNIT_WIDTH=8)
+        message(STATUS "PCRE2 found (lazy dlopen): ${PCRE2_LIBRARY}")
+        target_compile_definitions(cfd PRIVATE
+            CFD_HAVE_PCRE2=1
+            CFD_PCRE2_DLOPEN=1
+            CFD_PCRE2_LIB_PATH="${PCRE2_LIBRARY}"
+            PCRE2_CODE_UNIT_WIDTH=8
+        )
         target_include_directories(cfd PRIVATE ${PCRE2_INCLUDE_DIR})
-        target_link_libraries(cfd PRIVATE ${PCRE2_LIBRARY})
+        target_link_libraries(cfd PRIVATE ${CMAKE_DL_LIBS})
     else()
         message(WARNING "PCRE2 not found; falling back to POSIX regex")
     endif()
@@ -89,6 +94,7 @@ endif()
 if(CFD_PGO_GENERATE)
     target_compile_options(cfd PRIVATE -fprofile-instr-generate)
     target_link_options(cfd PRIVATE -fprofile-instr-generate)
+    target_compile_definitions(cfd PRIVATE CFD_PGO_GENERATE=1)
 elseif(CFD_PGO_USE)
     target_compile_options(cfd PRIVATE -fprofile-instr-use=${CFD_PGO_USE} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
     target_link_options(cfd PRIVATE -fprofile-instr-use=${CFD_PGO_USE})
@@ -109,9 +115,14 @@ target_include_directories(cfd_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(cfd_tests PRIVATE Threads::Threads)
 target_compile_options(cfd_tests PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
 if(PCRE2_INCLUDE_DIR AND PCRE2_LIBRARY)
-    target_compile_definitions(cfd_tests PRIVATE CFD_HAVE_PCRE2=1 PCRE2_CODE_UNIT_WIDTH=8)
+    target_compile_definitions(cfd_tests PRIVATE
+        CFD_HAVE_PCRE2=1
+        CFD_PCRE2_DLOPEN=1
+        CFD_PCRE2_LIB_PATH="${PCRE2_LIBRARY}"
+        PCRE2_CODE_UNIT_WIDTH=8
+    )
     target_include_directories(cfd_tests PRIVATE ${PCRE2_INCLUDE_DIR})
-    target_link_libraries(cfd_tests PRIVATE ${PCRE2_LIBRARY})
+    target_link_libraries(cfd_tests PRIVATE ${CMAKE_DL_LIBS})
 endif()
 add_test(NAME cfd_unit_tests COMMAND cfd_tests)
 

@@ -4,6 +4,147 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(CFD_HAVE_PCRE2) && defined(CFD_PCRE2_DLOPEN)
+#include <dlfcn.h>
+#include <pthread.h>
+
+typedef struct {
+    bool loaded;
+    pcre2_code *(*compile)(PCRE2_SPTR, PCRE2_SIZE, uint32_t, int *, PCRE2_SIZE *,
+                           pcre2_compile_context *);
+    void (*code_free)(pcre2_code *);
+    int (*get_error_message)(int, PCRE2_UCHAR *, PCRE2_SIZE);
+    int (*jit_compile)(pcre2_code *, uint32_t);
+    int (*jit_match)(const pcre2_code *, PCRE2_SPTR, PCRE2_SIZE, PCRE2_SIZE, uint32_t,
+                     pcre2_match_data *, pcre2_match_context *);
+    int (*match)(const pcre2_code *, PCRE2_SPTR, PCRE2_SIZE, PCRE2_SIZE, uint32_t,
+                 pcre2_match_data *, pcre2_match_context *);
+    pcre2_match_data *(*match_data_create)(uint32_t, pcre2_general_context *);
+    void (*match_data_free)(pcre2_match_data *);
+    pcre2_match_context *(*match_context_create)(pcre2_general_context *);
+    void (*match_context_free)(pcre2_match_context *);
+    pcre2_jit_stack *(*jit_stack_create)(size_t, size_t, pcre2_general_context *);
+    void (*jit_stack_free)(pcre2_jit_stack *);
+    void (*jit_stack_assign)(pcre2_match_context *, pcre2_jit_callback, void *);
+    PCRE2_SIZE *(*get_ovector_pointer)(pcre2_match_data *);
+} cfd_pcre2_api_t;
+
+static cfd_pcre2_api_t g_pcre2 = {0};
+static pthread_once_t g_pcre2_once = PTHREAD_ONCE_INIT;
+
+static bool pcre2_bind_sym(void *handle, const char *name, void *fn_slot, size_t fn_size) {
+    void *sym = dlsym(handle, name);
+    if (sym == nullptr || fn_size != sizeof(void *)) {
+        return false;
+    }
+    memcpy(fn_slot, &sym, sizeof(void *));
+    return true;
+}
+
+static bool pcre2_load_from_handle(void *handle, cfd_pcre2_api_t *api) {
+#define CFD_LOAD_PCRE2(field, sym_name)                                                         \
+    do {                                                                                        \
+        if (!pcre2_bind_sym(handle, (sym_name), &api->field, sizeof(api->field))) {             \
+            return false;                                                                       \
+        }                                                                                       \
+    } while (0)
+
+    CFD_LOAD_PCRE2(compile, "pcre2_compile_8");
+    CFD_LOAD_PCRE2(code_free, "pcre2_code_free_8");
+    CFD_LOAD_PCRE2(get_error_message, "pcre2_get_error_message_8");
+    CFD_LOAD_PCRE2(jit_compile, "pcre2_jit_compile_8");
+    CFD_LOAD_PCRE2(jit_match, "pcre2_jit_match_8");
+    CFD_LOAD_PCRE2(match, "pcre2_match_8");
+    CFD_LOAD_PCRE2(match_data_create, "pcre2_match_data_create_8");
+    CFD_LOAD_PCRE2(match_data_free, "pcre2_match_data_free_8");
+    CFD_LOAD_PCRE2(match_context_create, "pcre2_match_context_create_8");
+    CFD_LOAD_PCRE2(match_context_free, "pcre2_match_context_free_8");
+    CFD_LOAD_PCRE2(jit_stack_create, "pcre2_jit_stack_create_8");
+    CFD_LOAD_PCRE2(jit_stack_free, "pcre2_jit_stack_free_8");
+    CFD_LOAD_PCRE2(jit_stack_assign, "pcre2_jit_stack_assign_8");
+    CFD_LOAD_PCRE2(get_ovector_pointer, "pcre2_get_ovector_pointer_8");
+
+#undef CFD_LOAD_PCRE2
+    api->loaded = true;
+    return true;
+}
+
+static void pcre2_load_once(void) {
+    static const char *const candidates[] = {
+#if defined(CFD_PCRE2_LIB_PATH)
+        CFD_PCRE2_LIB_PATH,
+#endif
+#if defined(__APPLE__)
+        "libpcre2-8.0.dylib",
+        "libpcre2-8.dylib",
+        "/opt/homebrew/opt/pcre2/lib/libpcre2-8.0.dylib",
+        "/usr/local/opt/pcre2/lib/libpcre2-8.0.dylib",
+#else
+        "libpcre2-8.so.0",
+        "libpcre2-8.so",
+#endif
+    };
+
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
+        if (candidates[i] == nullptr || candidates[i][0] == '\0') {
+            continue;
+        }
+        void *handle = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL);
+        if (handle == nullptr) {
+            continue;
+        }
+        cfd_pcre2_api_t tmp = {0};
+        if (pcre2_load_from_handle(handle, &tmp)) {
+            g_pcre2 = tmp;
+            return;
+        }
+        // Intentionally do not call dlclose (JIT/TSan/ASan cleanliness).
+    }
+}
+
+static bool cfd_pcre2_ensure_loaded(void) {
+    pthread_once(&g_pcre2_once, pcre2_load_once);
+    return g_pcre2.loaded;
+}
+
+#define pcre2_fn_compile g_pcre2.compile
+#define pcre2_fn_code_free g_pcre2.code_free
+#define pcre2_fn_get_error_message g_pcre2.get_error_message
+#define pcre2_fn_jit_compile g_pcre2.jit_compile
+#define pcre2_fn_jit_match g_pcre2.jit_match
+#define pcre2_fn_match g_pcre2.match
+#define pcre2_fn_match_data_create g_pcre2.match_data_create
+#define pcre2_fn_match_data_free g_pcre2.match_data_free
+#define pcre2_fn_match_context_create g_pcre2.match_context_create
+#define pcre2_fn_match_context_free g_pcre2.match_context_free
+#define pcre2_fn_jit_stack_create g_pcre2.jit_stack_create
+#define pcre2_fn_jit_stack_free g_pcre2.jit_stack_free
+#define pcre2_fn_jit_stack_assign g_pcre2.jit_stack_assign
+#define pcre2_fn_get_ovector_pointer g_pcre2.get_ovector_pointer
+
+#elif defined(CFD_HAVE_PCRE2)
+
+static bool cfd_pcre2_ensure_loaded(void) {
+    return true;
+}
+
+#define pcre2_fn_compile pcre2_compile
+#define pcre2_fn_code_free pcre2_code_free
+#define pcre2_fn_get_error_message pcre2_get_error_message
+#define pcre2_fn_jit_compile pcre2_jit_compile
+#define pcre2_fn_jit_match pcre2_jit_match
+#define pcre2_fn_match pcre2_match
+#define pcre2_fn_match_data_create pcre2_match_data_create
+#define pcre2_fn_match_data_free pcre2_match_data_free
+#define pcre2_fn_match_context_create pcre2_match_context_create
+#define pcre2_fn_match_context_free pcre2_match_context_free
+#define pcre2_fn_jit_stack_create pcre2_jit_stack_create
+#define pcre2_fn_jit_stack_free pcre2_jit_stack_free
+#define pcre2_fn_jit_stack_assign pcre2_jit_stack_assign
+#define pcre2_fn_get_ovector_pointer pcre2_get_ovector_pointer
+
+#endif
+
 static bool is_regex_meta(char c) {
     switch (c) {
     case '.':
@@ -561,48 +702,59 @@ static bool compile_pcre2_raw(cfd_pattern_t *p, const char *raw, size_t len, boo
                               char *err_buf, size_t err_cap) {
     p->kind = CFD_EXEC_REGEX;
 #if defined(CFD_HAVE_PCRE2)
-    uint32_t opts = PCRE2_UTF | PCRE2_UCP | PCRE2_DOTALL;
-    if (ci) {
-        opts |= PCRE2_CASELESS;
-    }
-    int errcode = 0;
-    PCRE2_SIZE erroff = 0;
-    p->re = pcre2_compile((PCRE2_SPTR)raw, len, opts, &errcode, &erroff, nullptr);
-    if (p->re == nullptr && errcode <= PCRE2_ERROR_UTF8_ERR1 &&
-        errcode >= PCRE2_ERROR_UTF8_ERR21) {
-        // Retry without PCRE2_UTF/PCRE2_UCP for raw non-UTF-8 byte patterns
-        opts &= ~(PCRE2_UTF | PCRE2_UCP);
-        p->re = pcre2_compile((PCRE2_SPTR)raw, len, opts, &errcode, &erroff, nullptr);
-    }
-    if (p->re == nullptr) {
-        if (err_buf != nullptr && err_cap > 0) {
-            PCRE2_UCHAR msg[128];
-            pcre2_get_error_message(errcode, msg, sizeof(msg));
-            snprintf(err_buf, err_cap, "invalid regex '%s' at offset %zu: %s", raw, (size_t)erroff,
-                     (const char *)msg);
+    if (cfd_pcre2_ensure_loaded()) {
+        uint32_t opts = PCRE2_UTF | PCRE2_UCP | PCRE2_DOTALL;
+        if (ci) {
+            opts |= PCRE2_CASELESS;
         }
-        return false;
+        int errcode = 0;
+        PCRE2_SIZE erroff = 0;
+        p->re = pcre2_fn_compile((PCRE2_SPTR)raw, len, opts, &errcode, &erroff, nullptr);
+        if (p->re == nullptr && errcode <= PCRE2_ERROR_UTF8_ERR1 &&
+            errcode >= PCRE2_ERROR_UTF8_ERR21) {
+            // Retry without PCRE2_UTF/PCRE2_UCP for raw non-UTF-8 byte patterns
+            opts &= ~(PCRE2_UTF | PCRE2_UCP);
+            p->re = pcre2_fn_compile((PCRE2_SPTR)raw, len, opts, &errcode, &erroff, nullptr);
+        }
+        if (p->re == nullptr) {
+            if (err_buf != nullptr && err_cap > 0) {
+                PCRE2_UCHAR msg[128];
+                pcre2_fn_get_error_message(errcode, msg, sizeof(msg));
+                snprintf(err_buf, err_cap, "invalid regex '%s' at offset %zu: %s", raw,
+                         (size_t)erroff, (const char *)msg);
+            }
+            return false;
+        }
+        p->jit_ok = (pcre2_fn_jit_compile(p->re, PCRE2_JIT_COMPLETE) == 0);
+        return true;
     }
-    p->jit_ok = (pcre2_jit_compile(p->re, PCRE2_JIT_COMPLETE) == 0);
-    return true;
 #else
+    (void)len;
+#endif
+#if !defined(CFD_HAVE_PCRE2) || defined(CFD_PCRE2_DLOPEN)
     int flags = REG_EXTENDED | (ci ? REG_ICASE : 0);
-    int rc = regcomp(&p->re, raw, flags);
+    int rc = regcomp(&p->posix_re, raw, flags);
     if (rc != 0) {
         if (err_buf != nullptr && err_cap > 0) {
             char msg[128];
-            regerror(rc, &p->re, msg, sizeof(msg));
+            regerror(rc, &p->posix_re, msg, sizeof(msg));
             snprintf(err_buf, err_cap, "invalid regex '%s': %s", raw, msg);
         }
         return false;
     }
-    p->re_compiled = true;
+    p->posix_compiled = true;
     return true;
+#else
+    return false;
 #endif
 }
 
 static bool compile_escaped_pcre2(cfd_pattern_t *p, const char *raw, size_t len, bool anchor_start,
                                   bool anchor_end, bool ci, char *err_buf, size_t err_cap) {
+    bool use_pcre2 = false;
+#if defined(CFD_HAVE_PCRE2)
+    use_pcre2 = cfd_pcre2_ensure_loaded();
+#endif
     // Worst case: every byte escaped (2 * len) + \A (2) + \z (2) + NUL (1)
     size_t cap = len * 2u + 5u;
     char *esc = (char *)malloc(cap);
@@ -611,8 +763,12 @@ static bool compile_escaped_pcre2(cfd_pattern_t *p, const char *raw, size_t len,
     }
     size_t n = 0;
     if (anchor_start) {
-        esc[n++] = '\\';
-        esc[n++] = 'A';
+        if (use_pcre2) {
+            esc[n++] = '\\';
+            esc[n++] = 'A';
+        } else {
+            esc[n++] = '^';
+        }
     }
     for (size_t i = 0; i < len; ++i) {
         if (is_regex_meta(raw[i])) {
@@ -621,8 +777,12 @@ static bool compile_escaped_pcre2(cfd_pattern_t *p, const char *raw, size_t len,
         esc[n++] = raw[i];
     }
     if (anchor_end) {
-        esc[n++] = '\\';
-        esc[n++] = 'z';
+        if (use_pcre2) {
+            esc[n++] = '\\';
+            esc[n++] = 'z';
+        } else {
+            esc[n++] = '$';
+        }
     }
     esc[n] = '\0';
     bool ok = compile_pcre2_raw(p, esc, n, ci, err_buf, err_cap);
@@ -798,6 +958,7 @@ bool cfd_matcher_init(cfd_matcher_t *m, const char *const *raw_patterns, size_t 
         }
         m->num_patterns = num_patterns;
         bool all_trivial = true;
+        bool uses_regex = false;
         for (size_t i = 0; i < num_patterns; ++i) {
             if (!compile_one_pattern(&m->patterns[i], raw_patterns[i], mode, global_ci, err_buf,
                                      err_cap)) {
@@ -807,8 +968,12 @@ bool cfd_matcher_init(cfd_matcher_t *m, const char *const *raw_patterns, size_t 
             if (m->patterns[i].kind != CFD_EXEC_ALL) {
                 all_trivial = false;
             }
+            if (m->patterns[i].kind == CFD_EXEC_REGEX) {
+                uses_regex = true;
+            }
         }
         m->match_all = all_trivial;
+        m->uses_regex = uses_regex;
     } else {
         m->match_all = true;
     }
@@ -855,11 +1020,12 @@ void cfd_matcher_destroy(cfd_matcher_t *m) {
             free(m->patterns[i].text);
 #if defined(CFD_HAVE_PCRE2)
             if (m->patterns[i].re != nullptr) {
-                pcre2_code_free(m->patterns[i].re);
+                pcre2_fn_code_free(m->patterns[i].re);
             }
-#else
-            if (m->patterns[i].re_compiled) {
-                regfree(&m->patterns[i].re);
+#endif
+#if !defined(CFD_HAVE_PCRE2) || defined(CFD_PCRE2_DLOPEN)
+            if (m->patterns[i].posix_compiled) {
+                regfree(&m->patterns[i].posix_re);
             }
 #endif
         }
@@ -876,26 +1042,39 @@ void cfd_matcher_destroy(cfd_matcher_t *m) {
 
 void cfd_match_scratch_init(cfd_match_scratch_t *s) {
     memset(s, 0, sizeof(*s));
-#if defined(CFD_HAVE_PCRE2)
-    s->match_data = pcre2_match_data_create(16, nullptr);
-    s->mctx = pcre2_match_context_create(nullptr);
-    s->jit_stack = pcre2_jit_stack_create(32 * 1024, 512 * 1024, nullptr);
-    if (s->mctx != nullptr && s->jit_stack != nullptr) {
-        pcre2_jit_stack_assign(s->mctx, nullptr, s->jit_stack);
-    }
-#endif
 }
+
+#if defined(CFD_HAVE_PCRE2)
+CFD_COLD static bool ensure_pcre2_scratch(cfd_match_scratch_t *s) {
+    if (s->match_data == nullptr) {
+        s->match_data = pcre2_fn_match_data_create(16, nullptr);
+        if (s->match_data == nullptr) {
+            return false;
+        }
+    }
+    if (s->mctx == nullptr) {
+        s->mctx = pcre2_fn_match_context_create(nullptr);
+    }
+    if (s->jit_stack == nullptr) {
+        s->jit_stack = pcre2_fn_jit_stack_create(32 * 1024, 512 * 1024, nullptr);
+        if (s->mctx != nullptr && s->jit_stack != nullptr) {
+            pcre2_fn_jit_stack_assign(s->mctx, nullptr, s->jit_stack);
+        }
+    }
+    return true;
+}
+#endif
 
 void cfd_match_scratch_destroy(cfd_match_scratch_t *s) {
 #if defined(CFD_HAVE_PCRE2)
     if (s->match_data != nullptr) {
-        pcre2_match_data_free(s->match_data);
+        pcre2_fn_match_data_free(s->match_data);
     }
     if (s->mctx != nullptr) {
-        pcre2_match_context_free(s->mctx);
+        pcre2_fn_match_context_free(s->mctx);
     }
     if (s->jit_stack != nullptr) {
-        pcre2_jit_stack_free(s->jit_stack);
+        pcre2_fn_jit_stack_free(s->jit_stack);
     }
 #endif
     memset(s, 0, sizeof(*s));
@@ -1135,25 +1314,40 @@ static bool match_single(const cfd_pattern_t *p, const char *target, size_t tlen
 
     case CFD_EXEC_REGEX: {
 #if defined(CFD_HAVE_PCRE2)
-        bool ascii = !bytes_has_non_ascii(target, tlen);
-        int rc;
-        if (ascii && p->jit_ok) {
-            rc = pcre2_jit_match(p->re, (PCRE2_SPTR)target, tlen, 0, PCRE2_NO_UTF_CHECK,
-                                 scratch->match_data, scratch->mctx);
-        } else {
-            rc = pcre2_match(p->re, (PCRE2_SPTR)target, tlen, 0, ascii ? PCRE2_NO_UTF_CHECK : 0,
-                             scratch->match_data, scratch->mctx);
+        if (CFD_LIKELY(p->re != nullptr)) {
+            if (CFD_UNLIKELY(scratch == nullptr)) {
+                return false;
+            }
+            if (CFD_UNLIKELY(scratch->match_data == nullptr)) {
+                if (!ensure_pcre2_scratch(scratch)) {
+                    return false;
+                }
+            }
+            bool ascii = !bytes_has_non_ascii(target, tlen);
+            int rc;
+            if (ascii && p->jit_ok) {
+                rc = pcre2_fn_jit_match(p->re, (PCRE2_SPTR)target, tlen, 0, PCRE2_NO_UTF_CHECK,
+                                        scratch->match_data, scratch->mctx);
+            } else {
+                rc = pcre2_fn_match(p->re, (PCRE2_SPTR)target, tlen, 0,
+                                    ascii ? PCRE2_NO_UTF_CHECK : 0, scratch->match_data,
+                                    scratch->mctx);
+            }
+            if (rc < 0) {
+                return false;
+            }
+            if (out_start) {
+                PCRE2_SIZE *ov = pcre2_fn_get_ovector_pointer(scratch->match_data);
+                *out_start = (size_t)ov[0];
+                *out_end = (size_t)ov[1];
+            }
+            return true;
         }
-        if (rc < 0) {
+#endif
+#if !defined(CFD_HAVE_PCRE2) || defined(CFD_PCRE2_DLOPEN)
+        if (!p->posix_compiled) {
             return false;
         }
-        if (out_start) {
-            PCRE2_SIZE *ov = pcre2_get_ovector_pointer(scratch->match_data);
-            *out_start = (size_t)ov[0];
-            *out_end = (size_t)ov[1];
-        }
-        return true;
-#else
         // POSIX regex requires NUL-terminated string
         char stack_buf[512];
         char *buf = stack_buf;
@@ -1163,10 +1357,12 @@ static bool match_single(const cfd_pattern_t *p, const char *target, size_t tlen
                 return false;
             }
         }
-        memcpy(buf, target, tlen);
+        if (tlen > 0) {
+            memcpy(buf, target, tlen);
+        }
         buf[tlen] = '\0';
         regmatch_t rm;
-        int rc = regexec(&p->re, buf, 1, &rm, 0);
+        int rc = regexec(&p->posix_re, buf, 1, &rm, 0);
         if (buf != stack_buf) {
             free(buf);
         }
@@ -1178,6 +1374,8 @@ static bool match_single(const cfd_pattern_t *p, const char *target, size_t tlen
             *out_end = (size_t)rm.rm_eo;
         }
         return true;
+#else
+        return false;
 #endif
     }
     }
