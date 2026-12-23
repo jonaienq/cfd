@@ -14,23 +14,28 @@ jobs:
           - os: ubuntu-latest
             cc: clang
             preset: release
-            install_cmd: sudo apt-get update && sudo apt-get install -y ninja-build libpcre2-dev
+            install_cmd: sudo apt-get update && sudo apt-get install -y ninja-build lld libpcre2-dev
+            extra_cmake_args: -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
           - os: ubuntu-latest
             cc: clang
             preset: asan
             install_cmd: sudo apt-get update && sudo apt-get install -y ninja-build libpcre2-dev
+            extra_cmake_args: ""
           - os: ubuntu-latest
             cc: clang
             preset: tsan
             install_cmd: sudo apt-get update && sudo apt-get install -y ninja-build libpcre2-dev
+            extra_cmake_args: ""
           - os: macos-latest
             cc: clang
             preset: release
             install_cmd: brew install ninja pcre2
+            extra_cmake_args: ""
           - os: macos-latest
             cc: clang
             preset: asan
             install_cmd: brew install ninja pcre2
+            extra_cmake_args: ""
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -42,7 +47,7 @@ jobs:
       - name: Configure
         env:
           CC: ${{ matrix.cc }}
-        run: cmake --preset ${{ matrix.preset }} -DCMAKE_C_COMPILER=${{ matrix.cc }}
+        run: cmake --preset ${{ matrix.preset }} -DCMAKE_C_COMPILER=${{ matrix.cc }} ${{ matrix.extra_cmake_args }}
 
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }}

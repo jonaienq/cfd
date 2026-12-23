@@ -5,6 +5,10 @@ set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON) # POSIX/Darwin/GNU syscall APIs alongside C23
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_compile_definitions(_GNU_SOURCE)
+endif()
+
 option(CFD_ENABLE_PCRE2 "Enable PCRE2 JIT regex backend" ON)
 option(CFD_ENABLE_LTO "Enable Link-Time Optimization" ON)
 option(CFD_NATIVE_ARCH "Optimize for host CPU (-mcpu=native / -march=native)" ON)
