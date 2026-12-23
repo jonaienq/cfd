@@ -12,10 +12,13 @@ endif()
 option(CFD_ENABLE_PCRE2 "Enable PCRE2 JIT regex backend" ON)
 option(CFD_ENABLE_LTO "Enable Link-Time Optimization" ON)
 option(CFD_NATIVE_ARCH "Optimize for host CPU (-mcpu=native / -march=native)" ON)
+option(CFD_STATIC "Build static binary (e.g. Alpine musl)" OFF)
 option(CFD_PGO_GENERATE "Build with Clang IR PGO instrumentation" OFF)
 set(CFD_PGO_USE "" CACHE FILEPATH "Path to merged .profdata file for PGO")
+option(CFD_ENABLE_BOLT "Emit ELF relocations (-Wl,--emit-relocs) for LLVM BOLT" OFF)
 option(CFD_USE_GETATTRLISTBULK "Use macOS getattrlistbulk for all directory reads" OFF)
 
+include(CheckCCompilerFlag)
 find_package(Threads REQUIRED)
 
 set(CFD_SOURCES
@@ -51,30 +54,55 @@ if(CFD_USE_GETATTRLISTBULK)
     target_compile_definitions(cfd PRIVATE CFD_FORCE_GETATTRLISTBULK=1)
 endif()
 
-# PCRE2 discovery
+# PCRE2 discovery (static direct link when CFD_STATIC=ON, lazy dlopen otherwise)
+set(CFD_PCRE2_MODE "NONE")
 if(CFD_ENABLE_PCRE2)
     find_program(PCRE2_CONFIG pcre2-config)
     if(PCRE2_CONFIG)
         execute_process(COMMAND ${PCRE2_CONFIG} --prefix OUTPUT_VARIABLE PCRE2_PREFIX OUTPUT_STRIP_TRAILING_WHITESPACE)
-        find_path(PCRE2_INCLUDE_DIR pcre2.h HINTS "${PCRE2_PREFIX}/include" /opt/homebrew/include /usr/local/include)
-        find_library(PCRE2_LIBRARY pcre2-8 HINTS "${PCRE2_PREFIX}/lib" /opt/homebrew/lib /usr/local/lib)
+        set(PCRE2_INC_HINTS "${PCRE2_PREFIX}/include" /opt/homebrew/include /usr/local/include /usr/include)
+        set(PCRE2_LIB_HINTS "${PCRE2_PREFIX}/lib" /opt/homebrew/lib /usr/local/lib /usr/lib /usr/lib64)
     else()
-        find_path(PCRE2_INCLUDE_DIR pcre2.h HINTS /opt/homebrew/include /usr/local/include /usr/include)
-        find_library(PCRE2_LIBRARY pcre2-8 HINTS /opt/homebrew/lib /usr/local/lib /usr/lib)
+        set(PCRE2_INC_HINTS /opt/homebrew/include /usr/local/include /usr/include)
+        set(PCRE2_LIB_HINTS /opt/homebrew/lib /usr/local/lib /usr/lib /usr/lib64)
     endif()
-    if(PCRE2_INCLUDE_DIR AND PCRE2_LIBRARY)
-        message(STATUS "PCRE2 found (lazy dlopen): ${PCRE2_LIBRARY}")
-        target_compile_definitions(cfd PRIVATE
-            CFD_HAVE_PCRE2=1
-            CFD_PCRE2_DLOPEN=1
-            CFD_PCRE2_LIB_PATH="${PCRE2_LIBRARY}"
-            PCRE2_CODE_UNIT_WIDTH=8
-        )
-        target_include_directories(cfd PRIVATE ${PCRE2_INCLUDE_DIR})
-        target_link_libraries(cfd PRIVATE ${CMAKE_DL_LIBS})
+    find_path(PCRE2_INCLUDE_DIR pcre2.h HINTS ${PCRE2_INC_HINTS})
+
+    if(CFD_STATIC)
+        find_library(PCRE2_STATIC_LIBRARY NAMES libpcre2-8.a HINTS ${PCRE2_LIB_HINTS})
+        if(PCRE2_INCLUDE_DIR AND PCRE2_STATIC_LIBRARY)
+            set(CFD_PCRE2_MODE "STATIC")
+            message(STATUS "PCRE2 found (static): ${PCRE2_STATIC_LIBRARY}")
+            target_compile_definitions(cfd PRIVATE
+                CFD_HAVE_PCRE2=1
+                PCRE2_CODE_UNIT_WIDTH=8
+            )
+            target_include_directories(cfd PRIVATE ${PCRE2_INCLUDE_DIR})
+            target_link_libraries(cfd PRIVATE ${PCRE2_STATIC_LIBRARY})
+        else()
+            message(WARNING "Static libpcre2-8.a not found; falling back to POSIX regex")
+        endif()
     else()
-        message(WARNING "PCRE2 not found; falling back to POSIX regex")
+        find_library(PCRE2_LIBRARY pcre2-8 HINTS ${PCRE2_LIB_HINTS})
+        if(PCRE2_INCLUDE_DIR AND PCRE2_LIBRARY)
+            set(CFD_PCRE2_MODE "DLOPEN")
+            message(STATUS "PCRE2 found (lazy dlopen): ${PCRE2_LIBRARY}")
+            target_compile_definitions(cfd PRIVATE
+                CFD_HAVE_PCRE2=1
+                CFD_PCRE2_DLOPEN=1
+                CFD_PCRE2_LIB_PATH="${PCRE2_LIBRARY}"
+                PCRE2_CODE_UNIT_WIDTH=8
+            )
+            target_include_directories(cfd PRIVATE ${PCRE2_INCLUDE_DIR})
+            target_link_libraries(cfd PRIVATE ${CMAKE_DL_LIBS})
+        else()
+            message(WARNING "PCRE2 not found; falling back to POSIX regex")
+        endif()
     endif()
+endif()
+
+if(CFD_STATIC)
+    target_link_options(cfd PRIVATE -static)
 endif()
 
 # Architecture & Optimization flags for Release builds
@@ -96,7 +124,21 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebI
             target_link_options(cfd PRIVATE -flto=auto)
         endif()
     endif()
-    if(APPLE AND CMAKE_BUILD_TYPE STREQUAL "Release")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_compile_options(cfd PRIVATE -fvisibility=hidden -ffunction-sections -fdata-sections)
+        if(CMAKE_BUILD_TYPE STREQUAL "Release")
+            target_link_options(cfd PRIVATE -Wl,--gc-sections)
+            if(NOT CFD_STATIC AND NOT CMAKE_C_FLAGS MATCHES "-fsanitize")
+                set(_cfd_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
+                set(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} -Werror")
+                check_c_compiler_flag("-fno-plt" CFD_HAS_FNO_PLT)
+                set(CMAKE_REQUIRED_FLAGS "${_cfd_saved_req_flags}")
+                if(CFD_HAS_FNO_PLT)
+                    target_compile_options(cfd PRIVATE -fno-plt)
+                endif()
+            endif()
+        endif()
+    elseif(APPLE AND CMAKE_BUILD_TYPE STREQUAL "Release")
         target_link_options(cfd PRIVATE -Wl,-dead_strip)
     endif()
 endif()
@@ -121,6 +163,16 @@ elseif(CFD_PGO_USE)
     endif()
 endif()
 
+# LLVM BOLT post-link optimization support (Linux ELF relocations)
+if(CFD_ENABLE_BOLT)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_compile_definitions(cfd PRIVATE CFD_ENABLE_BOLT=1)
+        target_link_options(cfd PRIVATE -Wl,--emit-relocs -Wl,-q)
+    else()
+        message(WARNING "CFD_ENABLE_BOLT is only supported on Linux ELF targets; ignoring")
+    endif()
+endif()
+
 # Unit tests
 enable_testing()
 add_executable(cfd_tests
@@ -135,7 +187,14 @@ add_executable(cfd_tests
 target_include_directories(cfd_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(cfd_tests PRIVATE Threads::Threads)
 target_compile_options(cfd_tests PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
-if(PCRE2_INCLUDE_DIR AND PCRE2_LIBRARY)
+if(CFD_PCRE2_MODE STREQUAL "STATIC")
+    target_compile_definitions(cfd_tests PRIVATE
+        CFD_HAVE_PCRE2=1
+        PCRE2_CODE_UNIT_WIDTH=8
+    )
+    target_include_directories(cfd_tests PRIVATE ${PCRE2_INCLUDE_DIR})
+    target_link_libraries(cfd_tests PRIVATE ${PCRE2_STATIC_LIBRARY})
+elseif(CFD_PCRE2_MODE STREQUAL "DLOPEN")
     target_compile_definitions(cfd_tests PRIVATE
         CFD_HAVE_PCRE2=1
         CFD_PCRE2_DLOPEN=1
@@ -144,6 +203,9 @@ if(PCRE2_INCLUDE_DIR AND PCRE2_LIBRARY)
     )
     target_include_directories(cfd_tests PRIVATE ${PCRE2_INCLUDE_DIR})
     target_link_libraries(cfd_tests PRIVATE ${CMAKE_DL_LIBS})
+endif()
+if(CFD_STATIC)
+    target_link_options(cfd_tests PRIVATE -static)
 endif()
 add_test(NAME cfd_unit_tests COMMAND cfd_tests)
 

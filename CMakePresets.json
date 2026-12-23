@@ -20,6 +20,16 @@
       }
     },
     {
+      "name": "portable-release",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build/portable-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CFD_ENABLE_LTO": "ON",
+        "CFD_NATIVE_ARCH": "OFF"
+      }
+    },
+    {
       "name": "debug",
       "inherits": "base",
       "binaryDir": "${sourceDir}/build/debug",
@@ -71,12 +81,25 @@
         "CFD_NATIVE_ARCH": "ON",
         "CFD_PGO_USE": "${sourceDir}/build/pgo-gen/cfd.profdata"
       }
+    },
+    {
+      "name": "pgo-bolt",
+      "inherits": "pgo-use",
+      "binaryDir": "${sourceDir}/build/pgo-bolt",
+      "cacheVariables": {
+        "CFD_ENABLE_BOLT": "ON",
+        "CMAKE_EXE_LINKER_FLAGS": "-fuse-ld=lld"
+      }
     }
   ],
   "buildPresets": [
     {
       "name": "release",
       "configurePreset": "release"
+    },
+    {
+      "name": "portable-release",
+      "configurePreset": "portable-release"
     },
     {
       "name": "debug",
@@ -97,6 +120,10 @@
     {
       "name": "pgo-use",
       "configurePreset": "pgo-use"
+    },
+    {
+      "name": "pgo-bolt",
+      "configurePreset": "pgo-bolt"
     }
   ]
 }

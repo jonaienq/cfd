@@ -67,8 +67,10 @@ static void test_simd_exact(void) {
     TEST_CHECK(cfd_simd_find_exact(abc, 6, "abcdef", 6) == abc + 0);
     TEST_CHECK(cfd_simd_find_exact("FooBar", 6, "foobar", 6) == nullptr);
 
-    /* Boundary haystack lengths: short, 15, 16, 17, 31, 32, 33, 64, 140, 257 */
-    static const size_t hay_lens[] = {5, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 140, 257};
+    /* Boundary haystack lengths: short, 16B, 32B, 64B, 128B, and 257B boundaries */
+    static const size_t hay_lens[] = {
+        5, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 127, 128, 129, 140, 257,
+    };
     static const char *const needles[] = {
         "X",
         "XY",
@@ -78,6 +80,8 @@ static void test_simd_exact(void) {
         "0123456789abcdef!", /* 17 bytes */
         "0123456789abcdef0123456789abcdef",  /* 32 bytes */
         "0123456789abcdef0123456789abcdefZ", /* 33 bytes */
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",  /* 64 bytes */
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef!", /* 65 bytes */
     };
 
     char hay[300];
@@ -96,9 +100,11 @@ static void test_simd_exact(void) {
             memset(hay, 'a', hlen);
             TEST_CHECK(cfd_simd_find_exact(hay, hlen, ndl, nlen) == nullptr);
 
-            /* Place needle at key offsets: start, boundary positions, and end */
+            /* Place needle at key offsets: start, 16/32/64/128B boundaries, and end */
             size_t max_pos = hlen - nlen;
-            size_t positions[] = {0, 1, 14, 15, 16, 17, 30, 31, 32, 33, 63, 64, 127, 128, max_pos};
+            size_t positions[] = {
+                0, 1, 14, 15, 16, 17, 30, 31, 32, 33, 62, 63, 64, 65, 126, 127, 128, 129, max_pos,
+            };
             for (size_t pi = 0; pi < sizeof(positions) / sizeof(positions[0]); ++pi) {
                 size_t pos = positions[pi];
                 if (pos > max_pos) {
@@ -115,16 +121,16 @@ static void test_simd_exact(void) {
     }
 
     /* False-positive first+last byte collisions across SIMD lanes before real match */
-    char fp_hay[200];
+    char fp_hay[260];
     memset(fp_hay, '.', sizeof(fp_hay));
-    /* Needle is "abcde"; plant decoys "aXXXe" at 0, 15, 16, 31, 32, 64, 128 */
-    static const size_t decoys[] = {0, 15, 16, 31, 32, 64, 128};
+    /* Needle is "abcde"; plant decoys "aXXXe" across 16/32/64/128B boundaries */
+    static const size_t decoys[] = {0, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129};
     for (size_t di = 0; di < sizeof(decoys) / sizeof(decoys[0]); ++di) {
         memcpy(fp_hay + decoys[di], "aXXXe", 5);
     }
     TEST_CHECK(cfd_simd_find_exact(fp_hay, sizeof(fp_hay), "abcde", 5) == nullptr);
-    memcpy(fp_hay + 173, "abcde", 5);
-    TEST_CHECK(cfd_simd_find_exact(fp_hay, sizeof(fp_hay), "abcde", 5) == fp_hay + 173);
+    memcpy(fp_hay + 252, "abcde", 5);
+    TEST_CHECK(cfd_simd_find_exact(fp_hay, sizeof(fp_hay), "abcde", 5) == fp_hay + 252);
 
     /* Embedded NUL bytes (binary-safe) */
     const char bin_hay[24] = "aaaa\0bbbb\0cccc\0dd\0ee\0ff";
@@ -147,8 +153,10 @@ static void test_simd_ci_and_eq(void) {
     TEST_CHECK(cfd_simd_find_ci(mixed, 6, "ef", 2) == mixed + 4);
     TEST_CHECK(cfd_simd_find_ci(mixed, 6, "zz", 2) == nullptr);
 
-    /* Boundary lengths (short <16B, 15/16/17/31/32/33B, long >128B) */
-    static const size_t hay_lens[] = {6, 15, 16, 17, 31, 32, 33, 64, 150, 260};
+    /* Boundary lengths (short <16B, 16B/32B/64B/128B/257B boundaries) */
+    static const size_t hay_lens[] = {
+        6, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 150, 257, 260,
+    };
     static const char *const ndl_lower[] = {
         "q",
         "qz",
@@ -157,6 +165,8 @@ static void test_simd_ci_and_eq(void) {
         "0123456789abcdefg",
         "abcdefghijklmnopqrstuvwxyz012345",
         "abcdefghijklmnopqrstuvwxyz0123456",
+        "abcdefghijklmnopqrstuvwxyz012345abcdefghijklmnopqrstuvwxyz012345",
+        "abcdefghijklmnopqrstuvwxyz012345abcdefghijklmnopqrstuvwxyz012345z",
     };
     static const char *const ndl_mixed[] = {
         "Q",
@@ -166,6 +176,8 @@ static void test_simd_ci_and_eq(void) {
         "0123456789ABCDEFG",
         "AbCdEfGhIjKlMnOpQrStUvWxYz012345",
         "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456",
+        "AbCdEfGhIjKlMnOpQrStUvWxYz012345ABCDEFGHIJKLMNOPQRSTUVWXYZ012345",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345AbCdEfGhIjKlMnOpQrStUvWxYz012345Z",
     };
 
     char hay[300];
@@ -181,7 +193,9 @@ static void test_simd_ci_and_eq(void) {
                 continue;
             }
             size_t max_pos = hlen - nlen;
-            size_t positions[] = {0, 1, 14, 15, 16, 17, 30, 31, 32, 33, 64, 128, max_pos};
+            size_t positions[] = {
+                0, 1, 14, 15, 16, 17, 30, 31, 32, 33, 62, 63, 64, 65, 126, 127, 128, 129, max_pos,
+            };
             for (size_t pi = 0; pi < sizeof(positions) / sizeof(positions[0]); ++pi) {
                 size_t pos = positions[pi];
                 if (pos > max_pos) {
@@ -197,31 +211,34 @@ static void test_simd_ci_and_eq(void) {
         }
     }
 
-    /* cfd_simd_eq_ci across short, boundary, and long lengths */
-    static const size_t eq_lens[] = {1, 7, 15, 16, 17, 31, 32, 33, 64, 150};
-    char buf_a[160];
-    char buf_b[160];
+    /* cfd_simd_eq_ci across short, 16/32/64/128/257B boundary lengths */
+    static const size_t eq_lens[] = {
+        1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 257,
+    };
+    char buf_a[300];
+    char buf_b[300];
     for (size_t ei = 0; ei < sizeof(eq_lens) / sizeof(eq_lens[0]); ++ei) {
         size_t n = eq_lens[ei];
         for (size_t k = 0; k < n; ++k) {
             char lo = (char)('a' + (k % 26));
-            char hi_ch = (char)((k & 1u) ? ('A' + (k % 26)) : lo);
+            char hi_ch = (k & 1u) ? (char)('A' + (k % 26)) : lo;
             buf_a[k] = hi_ch;
             buf_b[k] = lo;
         }
         TEST_CHECK(cfd_simd_eq_ci(buf_a, buf_b, n));
 
-        /* Mutate first, middle, and last positions to verify mismatch detection */
-        buf_a[0] = '0';
-        TEST_CHECK(!cfd_simd_eq_ci(buf_a, buf_b, n));
-        buf_a[0] = buf_b[0];
-
-        buf_a[n / 2] = '9';
-        TEST_CHECK(!cfd_simd_eq_ci(buf_a, buf_b, n));
-        buf_a[n / 2] = buf_b[n / 2];
-
-        buf_a[n - 1] = '!';
-        TEST_CHECK(!cfd_simd_eq_ci(buf_a, buf_b, n));
+        /* Mutate first, middle, lane-boundary, and last positions to verify mismatch detection */
+        size_t mut_pos[] = {0, n / 2, 15, 16, 31, 32, 63, 64, 127, 128, n - 1};
+        for (size_t mi = 0; mi < sizeof(mut_pos) / sizeof(mut_pos[0]); ++mi) {
+            size_t mp = mut_pos[mi];
+            if (mp >= n) {
+                continue;
+            }
+            char saved = buf_a[mp];
+            buf_a[mp] = '!';
+            TEST_CHECK(!cfd_simd_eq_ci(buf_a, buf_b, n));
+            buf_a[mp] = saved;
+        }
     }
 
     /*
@@ -234,7 +251,9 @@ static void test_simd_ci_and_eq(void) {
      *   ']' (0x5D) | 0x20 == 0x7D ('}')
      *   '^' (0x5E) | 0x20 == 0x7E ('~')
      *   0xC1       | 0x20 == 0xE1 (non-ASCII high-bit bytes)
-     * Test both scalar (<16B) and NEON/SIMD (>=16B, >=32B, >128B) paths!
+     *   0x80       | 0x20 == 0xA0 (high-bit boundary)
+     *   0xDF       | 0x20 == 0xFF (high-bit upper boundary)
+     * Test scalar (<16B), SSE2/NEON (16B), AVX2 (32B), AVX-512BW (64B), 128B, and 257B!
      */
     typedef struct {
         unsigned char a;
@@ -250,10 +269,14 @@ static void test_simd_ci_and_eq(void) {
         {'^', '~'},
         {'0', 'p'},
         {'9', 'y'},
+        {0x80u, 0xA0u},
         {0xC1u, 0xE1u},
+        {0xDFu, 0xFFu},
     };
 
-    static const size_t edge_lens[] = {1, 8, 15, 16, 17, 32, 33, 140};
+    static const size_t edge_lens[] = {
+        1, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 257,
+    };
     for (size_t pi = 0; pi < sizeof(bad_pairs) / sizeof(bad_pairs[0]); ++pi) {
         unsigned char ca = bad_pairs[pi].a;
         unsigned char cb = bad_pairs[pi].b;
@@ -261,25 +284,38 @@ static void test_simd_ci_and_eq(void) {
             size_t len = edge_lens[li];
             memset(buf_a, 'x', len);
             memset(buf_b, 'x', len);
-            /* Put mismatching pair at start and at end (exercising vector lanes & tail) */
+            /* Put mismatching pair at start, 64B lane boundary, and end */
             buf_a[0] = (char)ca;
             buf_b[0] = (char)cb;
             TEST_CHECK(!cfd_simd_eq_ci(buf_a, buf_b, len));
 
             buf_a[0] = 'x';
             buf_b[0] = 'x';
+            if (len > 64) {
+                buf_a[63] = (char)ca;
+                buf_b[63] = (char)cb;
+                TEST_CHECK(!cfd_simd_eq_ci(buf_a, buf_b, len));
+                buf_a[63] = 'x';
+                buf_b[63] = 'x';
+
+                buf_a[64] = (char)ca;
+                buf_b[64] = (char)cb;
+                TEST_CHECK(!cfd_simd_eq_ci(buf_a, buf_b, len));
+                buf_a[64] = 'x';
+                buf_b[64] = 'x';
+            }
             buf_a[len - 1] = (char)ca;
             buf_b[len - 1] = (char)cb;
             TEST_CHECK(!cfd_simd_eq_ci(buf_a, buf_b, len));
 
             /* Same check via cfd_simd_find_ci */
-            char hay_edge[160];
+            char hay_edge[300];
             memset(hay_edge, 'm', len);
             hay_edge[len / 2] = (char)ca;
             char ndl_edge[2] = {(char)cb, '\0'};
             TEST_CHECK(cfd_simd_find_ci(hay_edge, len, ndl_edge, 1) == nullptr);
 
-            /* Multi-byte needle containing '_' vs '\x7f' */
+            /* Multi-byte needle containing '_' vs '\x7f' etc. */
             if (len >= 4) {
                 memset(hay_edge, 'm', len);
                 hay_edge[len - 4] = 'a';
@@ -299,15 +335,19 @@ static void test_simd_memrchr(void) {
     TEST_CHECK(cfd_simd_memrchr(single, 1, 'a') == single);
     TEST_CHECK(cfd_simd_memrchr(single, 1, 'b') == nullptr);
 
-    static const size_t lens[] = {1, 5, 15, 16, 17, 31, 32, 33, 64, 140, 257};
-    char buf[260];
+    static const size_t lens[] = {
+        1, 5, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 140, 257,
+    };
+    char buf[300];
     for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); ++li) {
         size_t len = lens[li];
         memset(buf, 'a', len);
         TEST_CHECK(cfd_simd_memrchr(buf, len, '/') == nullptr);
 
-        /* Single occurrence at every interesting position */
-        size_t positions[] = {0, 1, 14, 15, 16, 17, 30, 31, 32, 33, 63, 64, 128, len - 1};
+        /* Single occurrence at every interesting SIMD boundary position */
+        size_t positions[] = {
+            0, 1, 14, 15, 16, 17, 30, 31, 32, 33, 62, 63, 64, 65, 126, 127, 128, 129, len - 1,
+        };
         for (size_t pi = 0; pi < sizeof(positions) / sizeof(positions[0]); ++pi) {
             size_t pos = positions[pi];
             if (pos >= len) {

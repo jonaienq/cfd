@@ -146,7 +146,18 @@ int main(int argc, char **argv) {
 
 #if CFD_FAST_EXIT_ALLOWED
     (void)fflush(stderr);
+#ifdef CFD_ENABLE_BOLT
+    // Allow llvm-bolt --instrument's .fini_array runtime to flush .fdata during profiling.
+    if (CFD_LIKELY(getenv("CFD_BOLT_INSTR") == nullptr)) {
+        _exit(exit_code);
+    }
+    cfd_output_destroy(&out);
+    cfd_matcher_destroy(&matcher);
+    cfd_config_destroy(&cfg);
+    return exit_code;
+#else
     _exit(exit_code);
+#endif
 #else
     cfd_output_destroy(&out);
     cfd_matcher_destroy(&matcher);

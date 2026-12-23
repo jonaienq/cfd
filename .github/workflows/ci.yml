@@ -17,6 +17,11 @@ jobs:
             install_cmd: sudo apt-get update && sudo apt-get install -y ninja-build lld libpcre2-dev
             extra_cmake_args: -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
           - os: ubuntu-latest
+            cc: gcc
+            preset: portable-release
+            install_cmd: sudo apt-get update && sudo apt-get install -y ninja-build libpcre2-dev
+            extra_cmake_args: ""
+          - os: ubuntu-latest
             cc: clang
             preset: asan
             install_cmd: sudo apt-get update && sudo apt-get install -y ninja-build libpcre2-dev
@@ -54,3 +59,23 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build/${{ matrix.preset }} --output-on-failure
+
+  alpine-musl-static:
+    runs-on: ubuntu-latest
+    container: alpine:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: apk add --no-cache gcc musl-dev linux-headers cmake ninja pcre2-dev pcre2-static python3 git
+
+      - name: Configure (static portable musl)
+        run: >
+          cmake -B build/static -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc
+          -DCFD_NATIVE_ARCH=OFF -DCFD_STATIC=ON -DCFD_ENABLE_LTO=ON
+
+      - name: Build
+        run: cmake --build build/static
+
+      - name: Test
+        run: ctest --test-dir build/static --output-on-failure
