@@ -52,33 +52,30 @@ jobs:
             target: aarch64-unknown-linux-musl
 
     runs-on: ${{ matrix.runner }}
-    container: alpine:latest
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install dependencies
-        run: apk add --no-cache gcc musl-dev linux-headers cmake ninja pcre2-dev pcre2-static python3 git binutils tar
-
-      - name: Configure & build static portable musl
-        run: |
-          cmake -B build/static -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc \
-            -DCFD_NATIVE_ARCH=OFF -DCFD_STATIC=ON -DCFD_ENABLE_LTO=ON
-          cmake --build build/static
-          ctest --test-dir build/static --output-on-failure
-          strip build/static/cfd
-
-      - name: Package tarball
+      - name: Build static portable musl tarball in Alpine container
         env:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
         run: |
-          PKG="cfd-${TAG}-${TARGET}"
-          mkdir -p "${PKG}/completions" "${PKG}/doc"
-          cp build/static/cfd "${PKG}/cfd"
-          cp completions/cfd.bash completions/_cfd completions/cfd.fish "${PKG}/completions/"
-          cp doc/cfd.1 "${PKG}/doc/"
-          cp LICENSE README.md "${PKG}/"
-          tar -czf "${PKG}.tar.gz" "${PKG}"
+          docker run --rm -v "$PWD:/work" -w /work -e TAG -e TARGET alpine:latest sh -c '
+            set -eu
+            apk add --no-cache gcc musl-dev linux-headers cmake ninja pcre2-dev pcre2-static python3 git binutils tar
+            cmake -B build/static -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc \
+              -DCFD_NATIVE_ARCH=OFF -DCFD_STATIC=ON -DCFD_ENABLE_LTO=ON
+            cmake --build build/static
+            ctest --test-dir build/static --output-on-failure
+            strip build/static/cfd
+            PKG="cfd-${TAG}-${TARGET}"
+            mkdir -p "${PKG}/completions" "${PKG}/doc"
+            cp build/static/cfd "${PKG}/cfd"
+            cp completions/cfd.bash completions/_cfd completions/cfd.fish "${PKG}/completions/"
+            cp doc/cfd.1 "${PKG}/doc/"
+            cp LICENSE README.md "${PKG}/"
+            tar -czf "${PKG}.tar.gz" "${PKG}"
+          '
 
       - uses: actions/upload-artifact@v4
         with:
