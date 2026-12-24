@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> **Merged into [jonaienq/agentic](https://github.com/jonaienq/agentic)!** `cfd` now lives at [`tools/cfd`](https://github.com/jonaienq/agentic/tree/main/tools/cfd) inside the unified 15-tool C23 CLI monorepo.
+>
+> Install via Homebrew (`brew install jonaienq/tap/agentic`) or one-liner (`curl -fsSL https://raw.githubusercontent.com/jonaienq/agentic/main/install.sh | sh`).
+
 # cfd
 
 A parallel, `fd`- and `bfd`-compatible file search utility written in modern **C23**.
