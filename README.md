@@ -2,7 +2,19 @@
 
 A parallel, `fd`- and `bfd`-compatible file search utility written in modern **C23**.
 
-Built for minimal binary footprint (~150 KiB stripped), low peak RSS, and maximum directory-traversal throughput on macOS (Apple Silicon / APFS) and Linux (`getdents64`).
+Built for minimal binary footprint (~184 KiB stripped), low peak RSS, and maximum directory-traversal throughput on macOS (Apple Silicon / APFS) and Linux (`getdents64`).
+
+## Install
+
+**Homebrew (macOS & Linux):**
+```sh
+brew install jonaienq/tap/cfd
+```
+
+**Quick install (macOS arm64 & Linux x86_64 / arm64 static musl):**
+```sh
+curl -fsSL https://raw.githubusercontent.com/jonaienq/cfd/main/install.sh | sh
+```
 
 ## Highlights
 
